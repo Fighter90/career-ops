@@ -150,9 +150,10 @@ test("the six analytics routes launch with process.execPath and windowsHide", as
   }
 });
 
-// Every route that calls execFile, found by reading the route tree. The two
-// tests above drive exactly these; a route added later that execFiles a core
-// script fails here until it is driven there too.
+// Every route that calls execFile, found by reading the route tree. The tests
+// above drive exactly these; a route added later that execFiles a core script
+// fails here until it is driven there too. version execFiles git rather than a
+// core script, so it is driven for the launch shape alone.
 const DRIVEN_ROUTES = [
   "company-history",
   "doctor",
@@ -164,7 +165,17 @@ const DRIVEN_ROUTES = [
   "quiet-companies",
   "stats",
   "upskill",
+  "version",
 ];
+
+test("version launches its git probe with windowsHide", async () => {
+  const { GET } = await route("version");
+  const { launches: made } = await call(GET);
+  assert.equal(made.length, 1, "version: one launch");
+  assert.equal(made[0].file, "git", "version: launched git");
+  assert.equal(made[0].script, "rev-parse", "version: asked for the short SHA");
+  assert.equal(made[0].options?.windowsHide, true, "version: launched with windowsHide");
+});
 
 test("census: the routes driven above are every route that calls execFile", () => {
   const apiRoot = fileURLToPath(new URL("../../src/app/api", import.meta.url));
@@ -180,7 +191,7 @@ test("census: the routes driven above are every route that calls execFile", () =
 // doctor: "the check didn't answer" is never "you're all set up".
 // ---------------------------------------------------------------------------
 
-const UNAVAILABLE = { available: false, onboardingNeeded: false, missing: [], warnings: [] };
+const UNAVAILABLE = { available: false, onboardingNeeded: false, missing: [], unpersonalized: [], warnings: [] };
 
 test("doctor reports unavailable when its child fails without output", async () => {
   // Given the doctor dies the way 0xC0000142 kills it: non-zero, nothing printed
@@ -218,18 +229,57 @@ test("doctor reports unavailable when the payload carries no onboarding verdict"
 test("doctor still relays a real verdict, including that onboarding is needed", async () => {
   // Given a healthy doctor that finds cv.md missing (a banner line before the
   // payload must not matter: the verdict is the last line)
-  standIn(
-    "doctor",
-    'console.log("banner");' +
-      'console.log(JSON.stringify({ onboardingNeeded: true, missing: ["cv.md"], warnings: ["w"] }));',
-  );
+  const unpersonalized = [{ path: "portals.yml", reason: "has no settings (empty or only comments)" }];
+  const verdict = { onboardingNeeded: true, missing: ["cv.md"], unpersonalized, warnings: ["w"] };
+  standIn("doctor", `console.log("banner"); console.log(JSON.stringify(${JSON.stringify(verdict)}));`);
   const { GET } = await route("doctor");
   assert.deepEqual((await call(GET)).body, {
     available: true,
     onboardingNeeded: true,
     missing: ["cv.md"],
+    unpersonalized,
     warnings: ["w"],
   });
+});
+
+// ---------------------------------------------------------------------------
+// followups: a cadence run that failed is a 500 with its reason, not "missing".
+// ---------------------------------------------------------------------------
+
+/** Run the followups handler; return its status and JSON body. */
+async function followupsGet() {
+  const { GET } = await route("followups");
+  const res = await GET(new Request("http://localhost/api/followups?full=1"));
+  return { status: res.status, body: await res.json() };
+}
+
+test("followups relays the cadence script's own JSON error with a 500", async () => {
+  // Given followup-cadence.mjs prints its {error} and exits 1, as it does on a
+  // tracker it cannot read
+  standIn("followup-cadence", 'console.log(JSON.stringify({ error: "tracker unreadable: EACCES" })); process.exit(1);');
+  // Then the route answers with that reason, not available:false
+  assert.deepEqual(await followupsGet(), { status: 500, body: { error: "tracker unreadable: EACCES" } });
+});
+
+test("followups names a crash from stderr when there is no JSON error", async () => {
+  // Given the script dies at import: Node prints the error, a stack, and ends
+  // stderr with its version banner
+  standIn("followup-cadence", 'import "career-ops-dependency-that-is-not-installed";');
+  const { status, body } = await followupsGet();
+  assert.equal(status, 500);
+  assert.match(body.error, /^followup-cadence\.mjs exit code 1: Error \[ERR_MODULE_NOT_FOUND\]: Cannot find package 'career-ops-dependency/);
+});
+
+test("followups reports a silent failed run as a 500 with its exit code", async () => {
+  standIn("followup-cadence", "process.exit(1);");
+  assert.deepEqual(await followupsGet(), { status: 500, body: { error: "followup-cadence.mjs exit code 1" } });
+});
+
+test("followups answers available:false only when the script is missing", async () => {
+  rmSync(join(codeRoot, "followup-cadence.mjs"));
+  const { status, body } = await followupsGet();
+  assert.equal(status, 200);
+  assert.equal(body.available, false);
 });
 
 // ---------------------------------------------------------------------------

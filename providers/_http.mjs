@@ -10,6 +10,7 @@ import {
 } from '../user-agent.mjs';
 import { providerFetchContext, isBlockedAddress, blockedAddressError } from './_ip-guard.mjs';
 import { currentConnectionScope, currentAbortSignal } from './_connection-scope.mjs';
+import { directConnect } from './_tls-connect.mjs';
 import { cachedText } from './_http-cache.mjs';
 import { normalizeUrl, aggregatorPostingId } from '../url-key.mjs';
 
@@ -62,6 +63,29 @@ export function resolveDefaultTimeoutMs(raw, fallback = 10_000) {
 let proxyAgent;
 let proxySignature;
 
+const INITIAL_GLOBAL_FETCH = globalThis.fetch;
+let directTransportPromise = null;
+
+// Preserve test stubs installed either before module load (--import/--require)
+// or after load (globalThis.fetch = ...), while routing unstubbed native
+// Node fetch through an undici Agent that omits ALPNProtocols (#7785).
+function isNativeFetch(fn) {
+  if (typeof fn !== 'function' || fn !== INITIAL_GLOBAL_FETCH) return false;
+  return Function.prototype.toString.call(fn).includes('internal/deps/undici/undici');
+}
+
+async function getDirectTransport() {
+  if (directTransportPromise === null) {
+    directTransportPromise = import('undici')
+      .then((mod) => {
+        if (typeof mod.Agent !== 'function' || typeof mod.fetch !== 'function') return null;
+        return { agent: new mod.Agent({ connect: directConnect }), fetch: mod.fetch };
+      })
+      .catch(() => null);
+  }
+  return directTransportPromise;
+}
+
 async function proxyFor(url) {
   if (process.env.CAREER_OPS_TRUST_PROXY_EGRESS !== '1') return { dispatcher: undefined, proxyHost: undefined };
   const target = new URL(url);
@@ -95,7 +119,7 @@ async function proxyFor(url) {
     // tunnel through the proxy. That is the default in undici 6 and 7. From
     // undici 8 an http:// target is forwarded as an absolute-form request
     // instead, which is what turned tests/providers/proxy-egress.test.mjs red.
-    proxyAgent = new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy, proxyTunnel: true });
+    proxyAgent = new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy, proxyTunnel: true, connect: directConnect });
     proxySignature = signature;
   }
   return { dispatcher: proxyAgent, proxyHost, fetchImpl: undiciFetch };
@@ -177,6 +201,15 @@ async function fetchInContext(url, { timeoutMs = resolveDefaultTimeoutMs(process
     // A trusted-proxy dispatcher, when configured, still takes precedence,
     // together with the fetchImpl proxyFor() paired it with.
     const scope = dispatcher ? undefined : currentConnectionScope();
+    let requestDispatcher = dispatcher ?? scope?.agent;
+    let requestFetch = scope?.fetch ?? fetchImpl;
+    if (!requestDispatcher && requestFetch === globalThis.fetch && isNativeFetch(globalThis.fetch)) {
+      const direct = await getDirectTransport();
+      if (direct) {
+        requestDispatcher = direct.agent;
+        requestFetch = direct.fetch;
+      }
+    }
     // A sweep's per-company watchdog aborts the board's signal when it times
     // out; fold it into this request's own timeout so an abandoned board stops
     // mid-flight instead of running on in the background (#5570). Read straight
@@ -188,13 +221,13 @@ async function fetchInContext(url, { timeoutMs = resolveDefaultTimeoutMs(process
       : controller.signal;
     let res;
     try {
-      res = await (scope?.fetch ?? fetchImpl)(url, {
+      res = await requestFetch(url, {
         method,
         headers: requestHeaders,
         body,
         redirect,
         signal: requestSignal,
-        dispatcher: dispatcher ?? scope?.agent,
+        dispatcher: requestDispatcher,
       });
     } catch (err) {
       if (!dispatcher && ['ENOTFOUND', 'EAI_AGAIN'].includes(err?.cause?.code)
@@ -227,10 +260,20 @@ async function fetchInContext(url, { timeoutMs = resolveDefaultTimeoutMs(process
       // parsing or displaying. The status code and its standard reason
       // phrase are what a log line needs; the raw body is still attached as
       // err.body for callers that want to inspect it.
-      const err = new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`);
+      //
+      // A Cloudflare challenge is the one case the status alone misreads: a
+      // managed challenge served as 429 reads as a rate limit (#7182), and no
+      // retry clears it. Cloudflare marks it with `cf-mitigated: challenge`,
+      // so the message names it and err.cfMitigated carries the header.
+      const cfMitigated = res.headers.get('cf-mitigated');
+      const challenge = CF_CHALLENGE_RE.test(cfMitigated ?? '')
+        ? ` (Cloudflare challenge, cf-mitigated: ${cfMitigated})`
+        : '';
+      const err = new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}${challenge}`);
       err.status = res.status;
       err.body = responseText;
       err.retryAfter = res.headers.get('retry-after');
+      err.cfMitigated = cfMitigated;
       // Only ever populated under redirect:'manual', where the 3xx arrives as a
       // non-ok response instead of being followed or thrown. Attached so a
       // caller can tell WHICH redirect it hit without gaining the ability to
@@ -639,6 +682,10 @@ const RETRY_DEFAULTS = { retries: 2, baseDelayMs: 500, maxDelayMs: 8_000 };
  */
 const REDIRECT_REFUSAL_CAUSE_MESSAGE = 'unexpected redirect';
 
+// Cloudflare's `cf-mitigated` value for a challenge (seen live on Workday and
+// The Muse: `challenge`).
+const CF_CHALLENGE_RE = /\bchallenge\b/i;
+
 /**
  * Awaitable sleep that honours a ctx-supplied clock, so tests never wall-clock
  * wait. `ctx` is the SECOND argument — a swapped `sleep(ctx, ms)` hands an
@@ -718,6 +765,17 @@ export function isRefusedRedirectError(err) {
 }
 
 /**
+ * Whether a failed request was a Cloudflare challenge, read from the
+ * `cf-mitigated` header fetchInContext keeps on the error.
+ *
+ * @param {any} err
+ * @returns {boolean}
+ */
+export function isCloudflareChallenge(err) {
+  return typeof err?.cfMitigated === 'string' && CF_CHALLENGE_RE.test(err.cfMitigated);
+}
+
+/**
  * Whether a failed request is worth retrying: 429, any 5xx, or a transport
  * error (no status — DNS, connection reset, or an abort that did not spend
  * this request's own timer). A 4xx other than 429 is the server telling us
@@ -732,11 +790,17 @@ export function isRefusedRedirectError(err) {
  * but it's deterministic and will never succeed on retry. See
  * isRefusedRedirectError() above for how it's distinguished.
  *
+ * A Cloudflare challenge (`cf-mitigated: challenge`, kept as err.cfMitigated
+ * by fetchInContext) is not retried either, even as a 429 or 503: the client
+ * is being challenged, not throttled, and the same request is challenged
+ * again (#7182).
+ *
  * @param {any} err - A thrown value: an Error with an optional `.status`, or anything else.
  * @returns {boolean}
  */
 export function isRetryableError(err) {
   const status = err?.status;
+  if (isCloudflareChallenge(err)) return false;
   if (status === 429) return true;
   if (typeof status === 'number' && status >= 500) return true;
   if (isRefusedRedirectError(err)) return false;
@@ -745,6 +809,19 @@ export function isRetryableError(err) {
   // third time. The size error carries no status, so without this it would
   // fall through to the network-error case below.
   if (err?.code === 'response_too_large') return false;
+  // A blocked address is a verdict about the host, not a transient failure: the
+  // same lookup resolves to the same private address next time. It carries no
+  // status, so without this it falls through to the network-error case and every
+  // blocked host costs three attempts and ~1.7 s of backoff per sweep.
+  //
+  // The code arrives on the error itself for a literal address, and on `cause`
+  // when the blocked lookup was what the request failed on: the guarded resolver
+  // hands the refusal to the connector, and fetch rejects with its own error whose
+  // cause is the verdict. Reading only the top level left the hostname path, which
+  // is the common one, still retrying.
+  if (err?.code === 'ECAREEROPS_BLOCKED_ADDRESS' || err?.cause?.code === 'ECAREEROPS_BLOCKED_ADDRESS') {
+    return false;
+  }
   // Checked after 429 / 5xx so a status the server actually sent still wins.
   if (err?.timedOut === true) return false;
   return status === undefined; // network error / abort that did not spend the timer

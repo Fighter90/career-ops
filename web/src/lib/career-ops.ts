@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as yaml from "js-yaml";
@@ -9,6 +10,7 @@ import { readTrackerFile, resolveTrackerPath, trackerLinkDirs } from "@/lib/core
 import { cachedFileValue } from "@/lib/stat-file-cache.mjs";
 import { resolveCodeRoot, resolveRootScript } from "@/lib/core/code-root.mjs";
 import { classifyTracker, parseApplications } from "@/lib/tracker-table.mjs";
+import { awaitingAge } from "@/lib/home/awaiting-age.mjs";
 import { parseStatusLog } from "@/lib/pipeline-sankey.mjs";
 // Pipeline rows are parsed in a plain .mjs for the same reason as
 // tracker-table.mjs: so `node --test` can exercise the real parser.
@@ -22,7 +24,7 @@ import { resolvePdfIndexPath } from "@/lib/core/pdf-index";
 // Pure parser, no I/O — shared with the apply flow's CV resolver so the two
 // don't drift into two different definitions of "which report does this
 // index row belong to" (#2599, #2008 review).
-import { pdfIndexEntryForReport } from "@/lib/apply/cv-selection.mjs";
+import { pdfIndexEntriesByReport, readyReportNumbers } from "@/lib/apply/cv-selection.mjs";
 // The managed-block markers and the profile read live together in one plain
 // module, so rememberFact() (the block's only WRITER) and readMemory() (its
 // reader) cannot drift apart, and so the read rule is testable from web/tests.
@@ -32,8 +34,14 @@ import { normalizeMemoryFact } from "@/lib/memory-fact.mjs";
 /**
  * Resolve the career-ops DATA root — the directory holding the user's files
  * (cv.md, data/, reports/). Same precedence as the core: CAREER_OPS_ROOT →
- * CAREER_OPS_DATA_DIR → `.career-ops-data` marker → the checkout itself. For
+ * CAREER_OPS_DATA_DIR → `.career-ops-data` marker → `~/career-ops-data` when the
+ * checkout is a Claude Code plugin install copy → the checkout itself. For
  * scripts, system modes and templates use resolveCodeRoot() (core/code-root.mjs).
+ *
+ * Throws UnsafeDataRootError (core/data-root.mjs) when an environment variable or
+ * the marker names a folder inside a plugin install copy, as the core does: that
+ * folder is deleted on the next plugin update. The error message is one line that
+ * names the setting to change; callers that report a bad data root surface it.
  */
 export function careerOpsRoot(): string {
   // `process.cwd()` is `<core>/web` for `next dev`/`next start`, so its parent is
@@ -60,6 +68,7 @@ export function careerOpsRoot(): string {
     process.env,
     path.resolve,
     path.join,
+    { homedir: os.homedir, realpath: fs.realpathSync, platform: process.platform },
   );
 }
 
@@ -197,6 +206,53 @@ export async function withCloseDates(applications: Application[]): Promise<Appli
   });
 }
 
+type PostingFactsModule = {
+  postingFactsIndex: (scanHistory: string, livenessLog: string) => Map<string, unknown>;
+  postingFactsForUrl: (index: Map<string, unknown>, url: string) => unknown;
+};
+
+let postingFactsModule: PostingFactsModule | null = null;
+
+async function loadPostingFactsModule(): Promise<PostingFactsModule | null> {
+  if (postingFactsModule) return postingFactsModule;
+  const file = path.join(
+    /* turbopackIgnore: true */ resolveCodeRoot(process.cwd(), process.env),
+    "lib",
+    "posting-facts.mjs",
+  );
+  try {
+    const mod = (await import(/* webpackIgnore: true */ pathToFileURL(file).href)) as Partial<PostingFactsModule>;
+    if (typeof mod.postingFactsIndex !== "function" || typeof mod.postingFactsForUrl !== "function") return null;
+    postingFactsModule = mod as PostingFactsModule;
+    return postingFactsModule;
+  } catch {
+    return null;
+  }
+}
+
+export type AwaitingAge = ReturnType<typeof awaitingAge>;
+
+/** Per tracker row: days since the scan first saw the posting, days since the
+ *  board's posting date, and the last conclusive still-open check, keyed by row
+ *  number. `fallbackUrl` supplies the posting URL when the tracker cell has none.
+ *  Reads scan-history.tsv and liveness-checks.tsv only; never fetches. A
+ *  missing file or module leaves every fact unknown ("unchecked"), never guessed. */
+export async function readAwaitingAges(
+  applications: Application[],
+  today: string,
+  fallbackUrl: (app: Application) => string = () => "",
+): Promise<Record<string, AwaitingAge>> {
+  const mod = await loadPostingFactsModule();
+  const index = mod ? mod.postingFactsIndex(read("data/scan-history.tsv") ?? "", read("data/liveness-checks.tsv") ?? "") : null;
+  const ages: Record<string, AwaitingAge> = {};
+  for (const app of applications) {
+    const href = postingHref(app.url) || fallbackUrl(app);
+    const facts = mod && index && href ? mod.postingFactsForUrl(index, href) : null;
+    ages[app.n] = awaitingAge(facts as Parameters<typeof awaitingAge>[0], today, app.closesAt ?? "");
+  }
+  return ages;
+}
+
 export type Application = {
   n: string;
   date: string;
@@ -311,46 +367,74 @@ export type PdfPathForReportResult =
  *  The manifest path comes from the core's resolvePdfIndexPath (ACL, honors
  *  CAREER_OPS_PDF_INDEX) rather than a hardcoded "data/pdf-index.tsv" literal
  *  — the exact class of bug that #2471 fixed in the core, once, for every
- *  reader. The parsing itself is pdfIndexEntryForReport, a pure function
+ *  reader. The parsing itself is pdfIndexEntriesByReport, a pure function
  *  shared with the apply flow's own CV resolver (cv-selection.mjs) so there
  *  is one definition of "which row matches this report", not two. */
 export async function pdfPathStatusForReport(n: string, kind: "cv" | "cover" = "cv"): Promise<PdfPathForReportResult> {
   const target = pdfIndexTarget(n);
   if (target === null) return { status: "invalid" };
-  const indexPath = await resolvePdfIndexPath();
-  if (!indexPath) return { status: "not-found" };
-  let tsv: string;
-  try {
-    tsv = fs.readFileSync(indexPath, "utf8");
-  } catch {
-    return { status: "not-found" };
-  }
+  const entries = await indexedPdfEntries(kind);
+  if (!entries) return { status: "not-found" };
+  const entry = entries.get(target);
+  if (!entry) return { status: "not-found" };
   const root = careerOpsRoot();
-  const entry = pdfIndexEntryForReport(tsv, target, kind);
-  if (!entry.found) return { status: "not-found" };
-  // The manifest is a user-layer file (generate-pdf.mjs writes it, but nothing
-  // stops a hand edit) turned into a filesystem read that this route then
-  // serves — the path must be contained BY CONSTRUCTION, not by trusting the
-  // writer. Rows are written relative to the WORKSPACE root (careerOpsRoot()),
-  // not to the manifest's own data/ directory — same base the pre-ACL version
-  // of this function used — and must stay under the project's output/ tree.
   const outputDir = path.resolve(root, "output");
   // Studio can still open the recorded HTML when the PDF is unavailable.
-  let html: string | null = null;
-  if (entry.html) {
-    const htmlAbs = path.resolve(root, entry.html);
-    if (htmlAbs.startsWith(outputDir + path.sep) && isRegularContainedFile(htmlAbs, outputDir)) html = htmlAbs;
-  }
+  const html = entry.html ? containedOutputFile(root, outputDir, entry.html) : null;
   if (!entry.path) return { status: "rejected", html };
-  const abs = path.resolve(root, entry.path);
-  if (!abs.startsWith(outputDir + path.sep)) return { status: "rejected", html };
-  // Scoped to outputDir, not the broader root: the lexical startsWith check
-  // above only rejects an unresolved path outside output/, but a symlink
-  // PLACED under output/ can still resolve to somewhere else inside root
-  // (e.g. reports/) and pass a root-scoped realpath check — serving a file
-  // this route was never meant to expose.
-  if (!isRegularContainedFile(abs, outputDir)) return { status: "rejected", html };
+  const abs = containedOutputFile(root, outputDir, entry.path);
+  if (!abs) return { status: "rejected", html };
   return { status: "found", path: abs, html };
+}
+
+/** The members of `reports` whose indexed CV PDF exists under output/ right
+ *  now, i.e. every n in `reports` for which pdfPathStatusForReport(n) is
+ *  "found". The pipeline list needs this for every tracker row: asking
+ *  pdfPathStatusForReport once per row re-resolved the data root and re-read
+ *  the manifest once per row, which took 8 s on a 5,000-row tracker (#6974).
+ *  Here the manifest is read once, and only rows for the asked-about reports
+ *  are stat'ed: manifest rows for reports no longer in the tracker cost
+ *  nothing, and an empty tracker checks no files at all. */
+export async function pdfReadyReportNumbers(reports: ReadonlySet<number>): Promise<Set<number>> {
+  if (reports.size === 0) return new Set();
+  const entries = await indexedPdfEntries("cv");
+  if (!entries) return new Set();
+  const root = careerOpsRoot();
+  const outputDir = path.resolve(root, "output");
+  return readyReportNumbers(entries, reports, (rel: string) => containedOutputFile(root, outputDir, rel) !== null);
+}
+
+/** Parsed manifest, report number -> first entry of that kind. Reused until
+ *  the manifest's mtime or size changes; the entries are only read, never
+ *  mutated, so callers share the cached Map. null when there is no manifest
+ *  or it cannot be read (same answer the per-call read gave: "not found"). */
+async function indexedPdfEntries(kind: "cv" | "cover"): Promise<Map<number, { path: string | null; html: string | null }> | null> {
+  const indexPath = await resolvePdfIndexPath();
+  if (!indexPath) return null;
+  try {
+    return cachedFileValue(indexPath, `pdf-index-${kind}`, (tsv) => pdfIndexEntriesByReport(tsv, kind));
+  } catch {
+    return null;
+  }
+}
+
+/** Absolute path of a manifest-relative file, or null unless it is a regular
+ *  file contained in output/.
+ *
+ *  The manifest is a user-layer file (generate-pdf.mjs writes it, but nothing
+ *  stops a hand edit) turned into a filesystem read that the viewer route then
+ *  serves — the path must be contained BY CONSTRUCTION, not by trusting the
+ *  writer. Rows are written relative to the WORKSPACE root (careerOpsRoot()),
+ *  not to the manifest's own data/ directory — same base the pre-ACL version
+ *  of this lookup used — and must stay under the project's output/ tree.
+ *  The realpath check is scoped to outputDir, not the broader root: the
+ *  lexical startsWith check only rejects an unresolved path outside output/,
+ *  but a symlink PLACED under output/ can still resolve to somewhere else
+ *  inside root (e.g. reports/) and pass a root-scoped realpath check. */
+function containedOutputFile(root: string, outputDir: string, rel: string): string | null {
+  const abs = path.resolve(root, rel);
+  if (!abs.startsWith(outputDir + path.sep)) return null;
+  return isRegularContainedFile(abs, outputDir) ? abs : null;
 }
 
 export async function pdfPathForReport(n: string): Promise<string | null> {
@@ -367,15 +451,13 @@ export async function pdfPathForReport(n: string): Promise<string | null> {
 export type LifecyclePhase = "first-run" | "in-between" | "established";
 /**
  * Server-side lifecycle, mirroring the core doctor.mjs prerequisite list with the
- * SAME existsSync semantics (the SSOT the OnboardingBanner already reads via
- * /api/doctor). The 4 user-layer prereqs: cv.md, config/profile.yml,
+ * same missing-file and empty-YAML checks. The 4 user-layer prereqs: cv.md, config/profile.yml,
  * modes/_profile.md, portals.yml (or CAREER_OPS_PORTALS).
  *   - first-run  → a TRULY empty install (no cv AND no data): the CV takeover.
  *     CRITICAL back-compat (maintainer): NEVER force onboarding on a user who
  *     already has data (a full pipeline/tracker with no cv.md is valid).
  *   - in-between → has cv/data but setup incomplete: dashboard + the nudge banner.
- *   - established → all 4 prereqs present.
- * onboardingNeeded mirrors doctor.mjs: true if ANY prereq is missing → show banner.
+ *   - established → all 4 prereqs present and both YAML files contain settings.
  */
 /** Absolute portals.yml path: CAREER_OPS_PORTALS when set, else <root>/portals.yml. */
 export function portalsConfigPath(root = careerOpsRoot(), env: NodeJS.ProcessEnv = process.env): string {
@@ -391,16 +473,6 @@ export function doctorState(snapshot?: Pick<PipelineSummary, "applications" | "i
   hasData: boolean;
 } {
   const root = careerOpsRoot();
-  const has = (rel: string) => {
-    try {
-      // The profile is where getProfilePath() says, not always <root>/config/profile.yml,
-      // so this agrees with core's `node doctor.mjs --json` under CAREER_OPS_PROFILE.
-      const file = rel === "config/profile.yml" ? getProfilePath(root) : path.join(root, rel);
-      return fs.existsSync(file);
-    } catch {
-      return false;
-    }
-  };
   // Keep this list shaped like doctor.mjs USER_LAYER_PREREQS so the #2369
   // freeze in test-all.mjs can grep the paths. portals.yml alone resolves
   // through portalsConfigPath (CAREER_OPS_PORTALS when set).
@@ -410,24 +482,44 @@ export function doctorState(snapshot?: Pick<PipelineSummary, "applications" | "i
     ["modes/_profile.md", "modes/_profile.md"],
     ["portals.yml", "portals.yml"],
   ];
-  const missing = prereqs
-    .filter(([rel]) => {
-      if (rel === "portals.yml") {
-        try {
-          return !fs.existsSync(portalsConfigPath(root));
-        } catch {
-          return true;
-        }
+  const missing: string[] = [];
+  let emptyYaml = false;
+  for (const [rel, label] of prereqs) {
+    let file: string;
+    try {
+      if (rel === "portals.yml") file = portalsConfigPath(root);
+      else if (rel === "config/profile.yml") file = getProfilePath(root);
+      else file = path.join(root, rel);
+    } catch {
+      missing.push(label);
+      continue;
+    }
+    if (!fs.existsSync(file)) {
+      missing.push(label);
+      continue;
+    }
+    if (rel === "config/profile.yml" || rel === "portals.yml") {
+      try {
+        // Mirror core's hasYamlContent. Malformed or unreadable files are
+        // diagnosed elsewhere and must not be offered for replacement.
+        const source = fs.readFileSync(file, "utf8");
+        const hasContent = source.split("\n").some((line) => {
+          const trimmed = line.trim();
+          return trimmed !== "" && !trimmed.startsWith("#");
+        });
+        const value = hasContent ? yaml.load(source) : null;
+        emptyYaml ||= value == null || (Object.prototype.toString.call(value) === "[object Object]" && Object.keys(value as object).length === 0);
+      } catch {
+        // Match doctor.mjs when a file exists but cannot be read.
       }
-      return !has(rel);
-    })
-    .map(([, label]) => label);
-  const hasCv = has("cv.md");
+    }
+  }
+  const hasCv = !missing.includes("cv.md");
   // Home already reads these files. Reuse that snapshot so its setup check
   // neither parses the tracker twice nor disagrees with the rendered queue.
   const hasData = (snapshot?.applications ?? readApplications()).length > 0 ||
     (snapshot?.inbox ?? readInbox()).some((j) => !j.done);
-  const onboardingNeeded = missing.length > 0;
+  const onboardingNeeded = missing.length > 0 || emptyYaml;
   const phase: LifecyclePhase = !hasCv && !hasData ? "first-run" : onboardingNeeded ? "in-between" : "established";
   return { phase, onboardingNeeded, missing, hasCv, hasData };
 }

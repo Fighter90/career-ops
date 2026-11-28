@@ -185,15 +185,50 @@ function validCheckpointCurrent(cur) {
     && (cur.retries === undefined || validIndexList(cur.retries));
 }
 
+// Explains specifically what settings differed between an existing checkpoint and
+// the current run options. Returns null when the settings are compatible.
+export function checkpointMismatch(cp, opts) {
+  if (!cp) return 'missing checkpoint';
+  const reasons = [];
+
+  if (opts?.shuffle) {
+    reasons.push('--shuffle is set (order is not reproducible)');
+  }
+
+  const cpAts = Array.isArray(cp.ats) ? cp.ats : [];
+  const optAts = Array.isArray(opts?.ats) ? opts.ats : [];
+  const added = optAts.filter((s) => !cpAts.includes(s));
+  const removed = cpAts.filter((s) => !optAts.includes(s));
+  if (added.length > 0 && removed.length > 0) {
+    reasons.push(`ATS sources differ (added: ${added.join(', ')}, removed: ${removed.join(', ')})`);
+  } else if (added.length > 0) {
+    reasons.push(`ATS sources differ (added: ${added.join(', ')})`);
+  } else if (removed.length > 0) {
+    reasons.push(`ATS sources differ (removed: ${removed.join(', ')})`);
+  } else if (JSON.stringify(cpAts) !== JSON.stringify(optAts)) {
+    reasons.push(`ATS sources order differed (was [${cpAts.join(', ')}], now [${optAts.join(', ')}])`);
+  }
+
+  const cpLimit = cp.limit ?? null;
+  const optLimit = (opts?.limit === Infinity || opts?.limit === undefined) ? null : opts.limit;
+  if (cpLimit !== optLimit) {
+    reasons.push(`limit changed (was ${cpLimit ?? 'none'}, now ${optLimit ?? 'none'})`);
+  }
+
+  const cpUndated = Boolean(cp.includeUndated);
+  const optUndated = Boolean(opts?.includeUndated);
+  if (cpUndated !== optUndated) {
+    reasons.push(`includeUndated changed (was ${cpUndated}, now ${optUndated})`);
+  }
+
+  return reasons.length > 0 ? reasons.join('; ') : null;
+}
+
 // A checkpoint written under different scan settings must not be resumed —
 // silently mixing sources, caps, or undated policy would corrupt the run's
 // semantics. --shuffle is never resumable: the sampled order isn't reproducible.
 export function checkpointCompatible(cp, opts) {
-  return Boolean(cp)
-    && !opts.shuffle
-    && JSON.stringify(cp.ats) === JSON.stringify(opts.ats)
-    && (cp.limit ?? null) === (opts.limit === Infinity ? null : opts.limit)
-    && cp.includeUndated === opts.includeUndated;
+  return Boolean(cp) && checkpointMismatch(cp, opts) === null;
 }
 
 // Flags are not the only settings a resume can mix. The portals.yml filters
@@ -647,6 +682,20 @@ export function parseArgs(argv) {
   // CodeRabbit flagged on #2745/#2746).
   validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS });
 
+  const consumed = new Set();
+  args.forEach((token, idx) => {
+    if (!VALUE_FLAGS.includes(token)) return;
+    const next = args[idx + 1];
+    if (typeof next === 'string' && !next.startsWith('-')) consumed.add(idx + 1);
+  });
+  const unexpected = args.find((token, idx) => !consumed.has(idx) && typeof token === 'string' && !token.startsWith('-'));
+  // "" is a present argument. A truthiness check treated it as absent and the
+  // run selected every source.
+  if (unexpected !== undefined) {
+    console.error(`Error: unexpected argument "${unexpected}". Pass a source with --ats, for example --ats ${unexpected}.`);
+    process.exit(1);
+  }
+
   const valueOf = (flag) => {
     const idx = args.indexOf(flag);
     if (idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith('--')) return args[idx + 1];
@@ -691,10 +740,22 @@ export function parseArgs(argv) {
     limit = Number(raw);
   }
   const atsArg = valueOf('--ats');
+  if (hasFlag(args, '--ats')) {
+    const listed = String(atsArg ?? '').split(',').map(s => s.trim()).filter(Boolean);
+    if (listed.length === 0) {
+      const valid = [...new Set([...Object.keys(SOURCES), ...KNOWN_ATS_VENDORS])].join(', ');
+      console.error(`Error: --ats needs a source, for example --ats greenhouse. Valid: ${valid}`);
+      process.exit(1);
+    }
+  }
   // --seeds: optional comma-separated VC portfolio sources (e.g. yc,a16z).
   // When set, the seed companies are fetched and probed via the ATS providers
   // instead of (or in addition to) the regular ATS directory walk.
   const seedsArg = valueOf('--seeds');
+  if (hasFlag(args, '--seeds') && !String(seedsArg ?? '').split(',').some(s => s.trim())) {
+    console.error(`Error: --seeds needs a source, for example --seeds yc. Valid: ${Object.keys(SEED_SOURCES).join(', ')}`);
+    process.exit(1);
+  }
   const seeds = seedsArg
     ? seedsArg.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
     : [];
@@ -1362,7 +1423,9 @@ export async function probeSeedBoards(candidates, providers, fetchBoard) {
  * @param {object}   [idCaches]  Store from openProviderIdCache(); each provider gets its slice as ctx.idCache.
  * @returns {Promise<object[]>}  New job offers (same shape as ATS scan offers).
  */
-export async function runSeedScan(seedId, opts, ctx, seenUrls, label, idCaches) {
+// `sink`, when given, receives matches as they are found (a stop signal mid-pass
+// still sees them) and is returned as `offers`.
+export async function runSeedScan(seedId, opts, ctx, seenUrls, label, idCaches, sink) {
   const source = SEED_SOURCES[seedId];
   if (!source) throw new Error(`runSeedScan: unknown seed "${seedId}"`);
 
@@ -1382,7 +1445,7 @@ export async function runSeedScan(seedId, opts, ctx, seenUrls, label, idCaches) 
     : companies;
 
   const cutoff = Date.now() - opts.sinceDays * 86_400_000;
-  const offers = [];
+  const offers = sink ?? [];
   let errors = 0;
   let noBoard = 0;
   // Ashby, Greenhouse and Lever each answer every board from one API host, and
@@ -1630,7 +1693,7 @@ export async function parallelEach(items, limit, fn, onItemDone = null, shouldSt
 async function filterLive(offers) {
   let chromium, checkUrlLiveness, newLivenessPage;
   try {
-    ({ chromium } = await import('playwright'));
+    ({ chromium } = await import('./lib/hardened-chromium.mjs'));
     ({ checkUrlLiveness, newLivenessPage } = await import('./liveness-browser.mjs'));
   } catch (err) {
     throw new Error(
@@ -1671,24 +1734,31 @@ function isoDay(v) {
   return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
 }
 
-function resumeRejected(cp, opts, filters, { freshOnMismatch = false } = {}) {
+export function resumeRejected(cp, opts, filters, { freshOnMismatch = false } = {}) {
   const changed = changedFilterKeys(cp, filters);
-  const settingsDiffer = !checkpointCompatible(cp, opts);
-  if (!settingsDiffer && changed.length === 0) return false;
+  const mismatch = checkpointMismatch(cp, opts);
+  if (!mismatch && changed.length === 0) return false;
+  const parts = [];
+  if (mismatch) parts.push(mismatch);
+  if (changed.length > 0) parts.push(`portals.yml ${changed.join(', ')}`);
+  const why = parts.join('; ');
   if (freshOnMismatch) {
-    const why = settingsDiffer
-      ? 'different settings (--ats, --limit, --include-undated, or --shuffle)'
-      : `portals.yml ${changed.join(', ')}`;
     console.error(`⚠️  Checkpoint at ${CHECKPOINT_PATH} does not match this run (${why}). Starting a fresh sweep. The checkpoint will be overwritten.`);
     return true;
   }
-  if (settingsDiffer) {
-    console.error('Error: checkpoint was written with different settings (--ats/--limit/--include-undated, or --shuffle is set) — rerun with the original flags, or delete the checkpoint to start fresh.');
+  if (mismatch && changed.length > 0) {
+    console.error(`Error: checkpoint was written with different settings (${mismatch}; portals.yml ${changed.join(', ')} changed) — rerun with matching flags and filters, pass --resume-if-compatible to start fresh on mismatch, or delete ${CHECKPOINT_PATH} to start fresh.`);
+  } else if (mismatch) {
+    console.error(`Error: checkpoint was written with different settings (${mismatch}) — rerun with the original flags, pass --resume-if-compatible to start fresh on mismatch, or delete ${CHECKPOINT_PATH} to start fresh.`);
   } else {
-    console.error(`Error: portals.yml ${changed.join(', ')} changed since the checkpoint was written — the boards already swept were filtered under the old settings. Restore them to finish this sweep, or delete ${CHECKPOINT_PATH} to start fresh.`);
+    console.error(`Error: portals.yml ${changed.join(', ')} changed since the checkpoint was written — the boards already swept were filtered under the old settings. Restore them to finish this sweep, pass --resume-if-compatible to start fresh on mismatch, or delete ${CHECKPOINT_PATH} to start fresh.`);
   }
   return true;
 }
+
+// Set when main() settles (see exitWhenDrained at the end of this file). From
+// then on, the --json SIGTERM handler in main() leaves the result as it is.
+let mainSettled = false;
 
 async function main() {
   const opts = parseArgs(process.argv);
@@ -1927,19 +1997,27 @@ async function main() {
   // at the very end, so a plain kill loses everything found so far. In --json mode
   // we instead flush the matches collected up to this point as a well-formed but
   // PARTIAL result (`stoppedEarly: true`) so the caller can still surface those
-  // roles. CLI/human runs keep the default terminate behavior (no handler).
+  // roles. A plain run gets its own handler below.
   // spawnSync with a timeout drops the JSON this handler writes to stdout.
   // Live deltas for the partial (stoppedEarly) report, so a mid-source SIGTERM
   // reports the work ACTUALLY done. totalCompaniesScanned is bumped by a whole
   // source's planned entries up front, and its errors fold into totalErrors only
   // once it finishes. The handler and the checkpoint both read stoppedScanCounts.
   let writeStopCheckpoint = () => false;
+  let flushDeadBoards = () => {};
   const restingCounters = () => stoppedScanCounts({ totalCompaniesScanned, totalErrors });
   let liveCounters = restingCounters;
   if (opts.json) {
     let flushed = false;
     process.on('SIGTERM', () => {
-      if (flushed) return;
+      // Once main() has settled, its complete result or its error is already
+      // out, the exit code is set, and the process is only waiting for its
+      // event loop to drain. A partial result then would be a second JSON
+      // document after the complete one and, without --dry-run, would save the
+      // same roles again. The handler returns instead of being removed: with no
+      // listener, the signal would kill the process, and the web's scheduled
+      // runner counts only exit 0 as a finished sweep.
+      if (flushed || mainSettled) return;
       flushed = true;
       void (async () => {
         let saved = false;
@@ -1950,10 +2028,6 @@ async function main() {
           }).offers;
           // --liveness verifies before any write. This stop cannot run that check.
           if (!opts.dryRun && !opts.liveness && kept.length) {
-            if (!existsSync(PIPELINE_PATH)) {
-              mkdirSync(path.dirname(PIPELINE_PATH), { recursive: true });
-              writeFileSync(PIPELINE_PATH, '# Pipeline\n\n## Pendientes\n', 'utf-8');
-            }
             await appendToPipeline(kept);
             saved = true;
           }
@@ -2022,6 +2096,44 @@ async function main() {
         }
       })();
     });
+  } else {
+    // A plain run (a terminal, cron, or a systemd unit with a time limit) had no
+    // handler, so SIGTERM or Ctrl-C lost every match since the last periodic
+    // checkpoint. Write the resume point and the dead-board memory, save the
+    // matches found so far, and exit nonzero so the run reads as interrupted.
+    let stopping = false;
+    const stopOn = (signal, code) => {
+      if (stopping || mainSettled) return;
+      stopping = true;
+      void (async () => {
+        let saved = false;
+        let checkpointed = false;
+        try {
+          if (!opts.dryRun) {
+            flushDeadBoards();
+            checkpointed = writeStopCheckpoint() === true;
+          }
+          const kept = filterBlacklistedOffers(newOffers.slice(), blacklist, {
+            includeBlacklisted: opts.includeBlacklisted,
+          }).offers;
+          // --liveness verifies before any write; an unverified match stays in
+          // the checkpoint's offers for the resumed run to verify.
+          if (!opts.dryRun && !opts.liveness && kept.length) {
+            await appendToPipeline(kept);
+            await appendToScanHistory(kept, date);
+            saved = true;
+          }
+          const fate = saved ? 'saved to pipeline'
+            : (opts.liveness && checkpointed ? 'held in the checkpoint for the --resume liveness pass' : 'not saved');
+          console.error(`\n⛔ ${signal}: sweep stopped — ${newOffers.length} matches so far, ${fate}, ${checkpointed ? 'checkpoint written (continue with --resume)' : 'no checkpoint written'}.`);
+        } catch (err) {
+          console.error(`\n⛔ ${signal}: sweep stopped; saving failed (${err.message}).`);
+        }
+        process.exit(code);
+      })();
+    };
+    process.on('SIGTERM', () => stopOn('SIGTERM', 143));
+    process.on('SIGINT', () => stopOn('SIGINT', 130));
   }
 
 
@@ -2155,6 +2267,7 @@ async function main() {
     let errors = 0;
     let deadBoardsSkipped = 0;
     const deadBoards = loadDeadBoards(DEAD_BOARDS_PATH);
+    flushDeadBoards = () => saveDeadBoardsBestEffort(deadBoards);
     let consecutiveResolverFailures = 0;
     let resolverOutage = false;
     // The board whose failure tripped the breaker. `name` is only the ATS
@@ -2441,12 +2554,13 @@ async function main() {
   for (const seedId of opts.seeds) {
     const seedSource = SEED_SOURCES[seedId];
     log(`\n🌱 ${seedSource.label} (${seedId}-seed) — fetching portfolio...`);
-    const result = await runSeedScan(seedId, opts, ctx, seenUrls, seedSource.label, idCaches);
+    const before = newOffers.length;
+    const result = await runSeedScan(seedId, opts, ctx, seenUrls, seedSource.label, idCaches, newOffers);
     if (result && result.offers) {
       totalCompaniesScanned += result.total || 0;
       totalErrors += result.errors || 0;
-      newOffers.push(...result.offers);
-      log(`  done — ${result.total} companies probed, ${result.offers.length} matches (${result.errors} errors, ${result.noBoard} with no board found)`);
+      const found = result.offers.length - before;
+      log(`  done — ${result.total} companies probed, ${found} matches (${result.errors} errors, ${result.noBoard} with no board found)`);
     }
   }
   // The history and VC seed passes run after every directory source has
@@ -2601,24 +2715,37 @@ async function main() {
 
 // Only run main() when invoked directly, not when imported by tests.
 if (isMainModule(import.meta.url)) {
-  // Exit explicitly once main() returns. The watchdog now cancels a timed-out
-  // board's work, but a keep-alive socket a single-host pool still holds (or a
-  // request aborting just as the summary prints) can otherwise keep the event
-  // loop open for minutes past the summary (#5570). Flush stdout first so a
-  // piped summary is never truncated.
-  const flushAndExit = (code) => {
-    // Exit from a write-completion callback, queued after whatever is already
-    // buffered, so a piped summary flushes first. `writableLength > 0` is not a
-    // reliable "wait for drain" signal — `drain` only fires for a write that
-    // returned false (past the high-water mark), so bytes queued below it would
-    // never drain and the process would hang (the opposite of the intent).
+  // Once main() settles, set the exit code and let the process end on its own
+  // when the event loop drains. On Windows, calling process.exit() right away
+  // made the run abort: Node 23 and later assert in libuv when process.exit()
+  // runs right after a request, until the fix in 24.20.0 and 26.7.0
+  // (nodejs/node#56645), and the run ends with a crash code instead of 0 or 1.
+  // Measured 2026-11-13 on Node 24.14.1 with --limit 3 --dry-run: a Greenhouse
+  // sweep aborted 4 times out of 4, and so did one that failed after the sweep;
+  // an Ashby sweep aborted 3 times out of 4.
+  //
+  // The timer keeps #5570's guarantee: if something still holds the loop open
+  // after the summary (a keep-alive socket, or a request aborting just as the
+  // summary prints), the process exits anyway after EXIT_BACKSTOP_MS. unref()
+  // keeps the timer itself from holding the process open, so a run whose loop
+  // drains never waits for it.
+  const EXIT_BACKSTOP_MS = 5_000;
+  const exitWhenDrained = (code) => {
+    mainSettled = true;
     process.exitCode = code;
-    process.stdout.write('', () => process.exit(code));
+    setTimeout(() => {
+      // Exit from a write-completion callback, queued after whatever is already
+      // buffered, so a piped summary flushes first. `writableLength > 0` is not a
+      // reliable "wait for drain" signal — `drain` only fires for a write that
+      // returned false (past the high-water mark), so bytes queued below it would
+      // never drain and the process would hang (the opposite of the intent).
+      process.stdout.write('', () => process.exit(code));
+    }, EXIT_BACKSTOP_MS).unref();
   };
   main()
-    .then(() => flushAndExit(0))
+    .then(() => exitWhenDrained(0))
     .catch(err => {
       console.error('Fatal:', err.message);
-      flushAndExit(1);
+      exitWhenDrained(1);
     });
 }

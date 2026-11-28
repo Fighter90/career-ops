@@ -26,6 +26,8 @@
 //   max_pages: 60        # a 6,000-posting walk
 
 import { intInRange } from './_config-utils.mjs';
+import { employmentTypeField } from './_employment-type.mjs';
+import { departmentTeamFields } from './_department-team.mjs';
 import { htmlToText } from './_html-to-text.mjs';
 import { coerceId } from './_ids.mjs';
 import { fetchJsonWithRetry, sleep } from './_http.mjs';
@@ -35,10 +37,11 @@ const ALLOWED_SMARTRECRUITERS_HOSTS = new Set(['api.smartrecruiters.com']);
 const SR_CAREERS_HOSTS = new Set(['careers.smartrecruiters.com', 'jobs.smartrecruiters.com']);
 const SR_PAGE_SIZE = 100;
 const SR_MAX_PAGES = 50;  // default cap (5000 postings @ 100/page) when the entry sets no max_pages
-// Upper bound an entry may opt in to with `max_pages` (10,000 postings). Bosch
-// alone listed 5,104 on 2026-11-10, past the default; the bound stays finite so
-// a typo can't walk a board forever.
-export const SR_HARD_MAX_PAGES = 100;
+// Upper bound an entry may opt in to with `max_pages` (30,000 postings). Bosch
+// alone listed 5,104 on 2026-11-10, past the default, and one board listed
+// 25,125 on 2026-11-18, which the API serves past offset 10,000; the bound stays
+// finite so a typo can't walk a board forever.
+export const SR_HARD_MAX_PAGES = 300;
 const SR_DETAIL_BATCH = 5;
 // A raised max_pages can mean 100 list requests to one public API host, so the
 // walk spaces its pages and retries a transient failure (429, 5xx, a dropped
@@ -198,8 +201,10 @@ export default {
       if (total === null && Number.isSafeInteger(json?.totalFound) && json.totalFound >= 0) total = json.totalFound;
       const parsed = parseSmartRecruitersResponse(json, entry.name, slug);
       all.push(...parsed);
-      // A dropped malformed ID must not hide postings on subsequent pages.
-      if (!Array.isArray(json?.content) || json.content.length < SR_PAGE_SIZE) { ended = true; break; }
+      // A dropped malformed ID must not hide postings on subsequent pages, so the
+      // raw page decides; the parser above already threw on a page that is not
+      // { content: [...] }.
+      if (json.content.length < SR_PAGE_SIZE) { ended = true; break; }
     }
     // The cap ended the walk with postings still unread, or with no sign the
     // board ended when the API reports no total. Said out loud: a silently
@@ -290,8 +295,14 @@ export default {
  * @returns {Array<{title: string, url: string, company: string, location: string, id?: string, postingId?: string, requisitionId?: string, language?: string}>}
  */
 export function parseSmartRecruitersResponse(json, companyName, companySlug) {
-  const items = json?.content;
-  if (!Array.isArray(items)) return [];
+  // { content: [] } is an empty page. Any other envelope ({}, { error }, a bare
+  // string) is a changed or failing API and must not read as a board with no
+  // open roles (ADDING_A_PROVIDER.md, "Defensive parsing"; #6906).
+  const items = json && Array.isArray(json.content) ? json.content : null;
+  if (!items) {
+    const got = json && typeof json === 'object' ? Object.keys(json).join(', ') : json === null ? 'null' : typeof json;
+    throw new Error(`smartrecruiters: unexpected response for ${companyName} — expected content[], got: [${got}]`);
+  }
   return items.flatMap(j => {
     const loc = j.location || {};
     const fullLocation = loc.fullLocation || [loc.city, loc.region, loc.country].filter(Boolean).join(', ');
@@ -334,6 +345,7 @@ export function parseSmartRecruitersResponse(json, companyName, companySlug) {
       url,
       location,
       company: companyName,
+      ...departmentTeamFields(j.department?.label),
       id: typeof j.id === 'string' || typeof j.id === 'number' ? String(j.id) : undefined,
       // The id exactly as the payload typed it, for the listing identity only:
       // a numeric id is stringified above for the detail call, but identity
@@ -342,6 +354,11 @@ export function parseSmartRecruitersResponse(json, companyName, companySlug) {
       ...(requisitionId ? { requisitionId } : {}),
       ...(language ? { language } : {}),
       ...(postedAt !== undefined ? { postedAt } : {}),
+      // typeOfEmployment.label: "Full-time", "Part-time", "Contract", "Intern".
+      // An internship is often labelled "Full-time" with experienceLevel.id
+      // "internship" (BoschGroup, 2026-11-22: 18 of the first 100), so that
+      // level decides, as Workable's experience level does.
+      ...employmentTypeField(j.experienceLevel?.id === 'internship' ? 'Internship' : j.typeOfEmployment?.label),
     }];
   });
 }

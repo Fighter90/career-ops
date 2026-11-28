@@ -311,7 +311,7 @@ const ADVANCED_STATUSES = new Set(['responded', 'assessment', 'interview', 'offe
 
 // Print order for the CONVERSION FUNNEL summary. A status absent here is
 // silently omitted from the printed funnel, so this must track states.yml.
-const FUNNEL_ORDER = ['evaluated', 'applied', 'responded', 'assessment', 'interview', 'offer', 'hired', 'rejected', 'discarded', 'skip'];
+const FUNNEL_ORDER = ['evaluated', 'speculative', 'applied', 'responded', 'assessment', 'interview', 'offer', 'hired', 'rejected', 'discarded', 'skip'];
 
 function normalizeList(value) {
   if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean);
@@ -570,6 +570,7 @@ requirement_importance:
     ['https://acme.wd1.myworkdayjobs.com/en-US/careers/job/R-1', 'workday'],
     ['https://careers.icims.com/jobs/9/x', 'icims'],
     ['https://jobs.dayforcehcm.com/en-US/co/CANDIDATEPORTAL/jobs/1', 'dayforce'],
+    ['https://acme.breezy.hr/p/abc-backend', 'breezy'],
     ['https://careers.example.com/jobs/1', 'careers.example.com'],
     ['not a url', null],
     ['', null],
@@ -579,6 +580,8 @@ requirement_importance:
     const got = atsVendorOf(url);
     if (got !== expected) failures.push(`atsVendorOf(${JSON.stringify(url)}) → ${JSON.stringify(got)}, expected ${JSON.stringify(expected)}`);
   }
+  // A vendor the shared detector knows for scan routing stays outside the analysis scope.
+  if (knownAtsVendorOf('https://acme.breezy.hr/p/abc-backend') !== null) failures.push('knownAtsVendorOf widened past VENDOR_ANALYSIS_SCOPE to breezy');
 
   // Report header fields survive the locale they were written in. French output
   // puts a space before the colon and accents "Archétype"; both used to make the
@@ -1208,7 +1211,7 @@ function classifyCompanySize(teamSize) {
   if (!teamSize) return 'unknown';
   const lower = teamSize.toLowerCase();
   // Extract numbers
-  const nums = lower.match(/[\d,]+/g);
+  const nums = lower.match(/\d[\d,]*/g);
   if (nums) {
     const max = Math.max(...nums.map(n => parseInt(n.replace(/,/g, ''))));
     if (max <= 50) return 'startup';
