@@ -11,7 +11,7 @@
 import { departmentTeamFields, sourceLabels } from './_department-team.mjs';
 import { htmlToText } from './_html-to-text.mjs';
 import { coerceId } from './_ids.mjs';
-import { fetchJsonWithRetry, sleep } from './_http.mjs';
+import { fetchJsonWithRetry, isCloudflareChallenge, isRetryableError, sleep } from './_http.mjs';
 import { intInRange } from './_config-utils.mjs';
 import { markTruncated } from '../lib/board-truncation.mjs';
 
@@ -30,6 +30,25 @@ import { markTruncated } from '../lib/board-truncation.mjs';
 // description length, so the response cap is a board-size limit in disguise;
 // the plain list and one detail per kept posting stay small at any size.
 const DETAIL_DELAY_MS = 200; // ADDING_A_PROVIDER.md: 150-250 ms between sequential requests
+
+// #8328 measured boards-api.greenhouse.io answering 403 as well as 429 under
+// load. Treat that host-specific throttle shape as retryable for board-list
+// calls only; a 403 stays permanent everywhere else.
+const BOARD_LIST_RETRY_POLICY = {
+  isRetryable: (err) => isRetryableError(err) || (err?.status === 403 && !isCloudflareChallenge(err)),
+};
+
+async function fetchBoardListJson(ctx, url, opts) {
+  try {
+    return await fetchJsonWithRetry(ctx, url, opts, BOARD_LIST_RETRY_POLICY);
+  } catch (err) {
+    if ((err?.status === 429 || err?.status === 403) && !isCloudflareChallenge(err)
+      && err !== null && (typeof err === 'object' || typeof err === 'function')) {
+      err.rateLimited = true;
+    }
+    throw err;
+  }
+}
 
 /** @param {any} entry */
 function parseDetailConfig(entry) {
@@ -108,7 +127,7 @@ function resolveApiUrl(entry) {
 
 // NaN-safe Date.parse — `|| undefined` would also coerce a valid epoch 0.
 function toEpochMs(value) {
-  if (!value) return undefined;
+  if (typeof value !== 'string') return undefined;
   const parsed = Date.parse(value);
   return Number.isNaN(parsed) ? undefined : parsed;
 }
@@ -119,8 +138,13 @@ function toEpochMs(value) {
 // it would read as "no open roles" on every scan (ADDING_A_PROVIDER.md,
 // "Defensive parsing").
 /** @param {any} json @param {{ name: string }} entry @returns {any[]} */
-function boardJobs(json, entry) {
-  if (json && Array.isArray(json.jobs)) return json.jobs;
+function usableBoardJobs(json, entry) {
+  if (json && Array.isArray(json.jobs)) {
+    return json.jobs.filter(/** @param {any} job */ job => (
+      typeof job?.title === 'string' && job.title.trim() !== ''
+      && typeof job.absolute_url === 'string' && job.absolute_url.trim() !== ''
+    ));
+  }
   const got = json && typeof json === 'object' ? Object.keys(json).join(', ') : json === null ? 'null' : typeof json;
   throw new Error(`greenhouse: unexpected response for ${entry.name} — expected jobs[], got: [${got}]`);
 }
@@ -276,11 +300,9 @@ export default {
     // expensive request.
     const listUrl = new URL(apiUrl);
     listUrl.searchParams.delete('content');
-    const json = /** @type {any} */ (await ctx.fetchJson(assertGreenhouseUrl(listUrl.href), { redirect: 'error' }));
-    const jobs = boardJobs(json, entry);
-    return jobs
-      .filter(/** @param {any} j */ j => j.absolute_url)
-      .map(/** @param {any} j */ j => ({ title: j.title || '', url: j.absolute_url, postedAt: toEpochMs(j.first_published) }));
+    const json = /** @type {any} */ (await fetchBoardListJson(ctx, assertGreenhouseUrl(listUrl.href), { redirect: 'error' }));
+    return usableBoardJobs(json, entry)
+      .map(/** @param {any} j */ j => ({ title: j.title, url: j.absolute_url, postedAt: toEpochMs(j.first_published) }));
   },
 
   async fetch(entry, ctx) {
@@ -302,7 +324,7 @@ export default {
     let json;
     let bodiesInline = true;
     try {
-      json = await ctx.fetchJson(listHref, { redirect: 'error' });
+      json = await fetchBoardListJson(ctx, listHref, { redirect: 'error' });
     } catch (err) {
       // A board with thousands of postings (SpaceX, Anduril) exceeds the body cap
       // once every posting body is embedded. Fall back to titles, URLs and dates:
@@ -311,11 +333,10 @@ export default {
       if (/** @type {any} */ (err)?.code !== 'response_too_large') throw err;
       const bare = new URL(apiUrl);
       bare.searchParams.delete('content');
-      json = await ctx.fetchJson(assertGreenhouseUrl(bare.href), { redirect: 'error' });
+      json = await fetchBoardListJson(ctx, assertGreenhouseUrl(bare.href), { redirect: 'error' });
       bodiesInline = false;
     }
-    const jobs = boardJobs(json, entry);
-    const usable = jobs.filter(/** @param {any} j */ j => j.absolute_url);
+    const usable = usableBoardJobs(json, entry);
     const boardSlug = new URL(apiUrl).pathname.match(/^\/v1\/boards\/([^/]+)\/jobs\/?$/)?.[1] || '';
 
     if (!bodiesInline) {
@@ -328,7 +349,7 @@ export default {
         // visa, country eligibility) cannot judge these postings. Say so.
         if (!probing) console.warn(`[greenhouse] ${entry.name}: board too large for content=true; read without descriptions, so description-based filters (content_filter, visa, country eligibility) cannot judge these postings.${fetchDetails ? '' : ' Set greenhouse.fetchDetails: true on this entry to fetch bodies for title-matched postings.'}`);
       } else {
-        const wanted = usable.filter(/** @param {any} j */ j => j.id != null && titleWanted(j.title || ''));
+        const wanted = usable.filter(/** @param {any} j */ j => j.id != null && titleWanted(j.title));
         const candidates = wanted.slice(0, detailLimit);
         let attempted = 0;
         let filled = 0;
@@ -400,7 +421,7 @@ export default {
       const locations = [...new Set(places)];
       const description = contentToText(j.content);
       return {
-        title: j.title || '',
+        title: j.title,
         url: j.absolute_url,
         company: entry.name,
         listingIdentity: boardSlug && (typeof j.id === 'string' || (typeof j.id === 'number' && Number.isSafeInteger(j.id)))

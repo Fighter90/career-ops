@@ -4,7 +4,7 @@ import { memo, startTransition, useCallback, useDeferredValue, useEffect, useLay
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Search, ChevronsUpDown, X, Compass, ArrowRight, ExternalLink, Download, FileText } from "lucide-react";
-import type { Application, InboxJob } from "@/lib/career-ops";
+import type { Application, AwaitingAge, InboxJob, TriageProfile } from "@/lib/career-ops";
 import { Badge } from "@/components/ui/badge";
 import { CompanyLogo } from "@/components/company-logo";
 import { CANONICAL_STATES, scoreNum, scoreTone } from "@/lib/format";
@@ -17,6 +17,7 @@ import { PipelineTableRowsSkeleton } from "@/components/page-loading-skeletons";
 import { startRouteProgress } from "@/components/route-progress";
 import { sortRows } from "@/lib/core/pipeline-sort.mjs";
 import { PageFrame } from "@/components/page-frame";
+import { isHiddenRow, listedRows, tabHidesRows } from "@/lib/pipeline-freshness.mjs";
 import { PIPELINE_TABS, pipelineQuery, pipelineTab, pipelineTabCounts, rowOnPipelineTab, tabStripScrollLeft, trackerDetailHref } from "@/lib/pipeline-navigation.mjs";
 import { isSearchOnlyWrite, queryWithLiveSearch } from "@/lib/list-search-sync.mjs";
 import { useListSearch } from "@/lib/use-list-search";
@@ -26,21 +27,47 @@ import { trackerCsv, trackerCsvFilename } from "@/lib/tracker-csv.mjs";
 import { clampTrackerWindow, initialTrackerWindow, TRACKER_OVERSCAN, TRACKER_ROW_PX, trackerWindow } from "@/lib/tracker-window.mjs";
 import { clearHeldSaves, excludeInFlightStatusRows, offscreenStatusFailures, reduceHeldSave } from "@/lib/status-save-hold.mjs";
 import { moveCursor, typingFromTarget } from "@/lib/inbox-keys.mjs";
-import { rangeKeys, selectionAfterFailedSave, trackerCommand } from "@/lib/tracker-keys.mjs";
+import { rangeKeys, selectionAfterFailedSave, trackerCommand, trackerCursorIndex } from "@/lib/tracker-keys.mjs";
 import { appliedPromptStale, appliedSelectionToken, appliedWriteAllowed } from "@/lib/applied-confirm.mjs";
 import { SCORE_FLOORS, keepsPendingNames, keepsStoredNames, normalizeView, omissionAfterAttempt, parseViews, removeView, savedViewPayload, upsertView, viewUpdates, viewsForMutation } from "@/lib/pipeline-views.mjs";
 import { trackerEmptyPresentation, trackerEmptyState, type TrackerEmptyState } from "@/lib/tracker-empty-state.mjs";
 import { trackerEmptyMessage } from "@/lib/tracker-empty.mjs";
 import { listEntrySync } from "@/lib/history-back.mjs";
 import { pipelineFindRolesHref } from "@/lib/scan-on-load.mjs";
+import { useT } from "@/components/i18n-provider";
+import { translateStatus } from "@/lib/i18n";
+import { rich } from "@/lib/i18n/rich";
 
 type Tab = (typeof PIPELINE_TABS)[number];
 type SavedView = NonNullable<ReturnType<typeof normalizeView>>;
 
-const SORT_KEYS = ["tracker", "company", "role", "score", "status", "date"] as const;
+const SORT_KEYS = ["tracker", "company", "role", "score", "status", "date", "applied"] as const;
 const VIEWS_KEY = "career-ops:pipeline-views";
-const REMOVAL_WARNING = "This removal is not saved yet. Reloading brings the view back.";
 type SortKey = (typeof SORT_KEYS)[number];
+type TranslateFn = ReturnType<typeof useT>;
+
+// Two date columns need names that say which date. The keys stay as they are,
+// since saved views and URLs carry them.
+function sortColumnLabel(t: TranslateFn, key: SortKey): string {
+  switch (key) {
+    case "tracker":
+      return t("tracker");
+    case "company":
+      return t("company");
+    case "role":
+      return t("role");
+    case "score":
+      return t("score");
+    case "status":
+      return t("status");
+    case "date":
+      return t("evaluated");
+    case "applied":
+      return t("applied");
+  }
+}
+
+const NO_HIDDEN_ROWS: Record<string, string> = {};
 
 export function PipelineView({
   applications,
@@ -49,6 +76,9 @@ export function PipelineView({
   inboxFitError = null,
   trackerShape = "rows",
   cvRows = [],
+  inboxAges = {},
+  hiddenRows = NO_HIDDEN_ROWS,
+  triage,
 }: {
   applications: Application[];
   inbox: InboxJob[] | null;
@@ -57,11 +87,18 @@ export function PipelineView({
   trackerShape?: "missing" | "empty" | "malformed" | "rows";
   /** Tracker row numbers that have a tailored CV PDF on disk. */
   cvRows?: string[];
+  /** Found, posted, and open facts per pending inbox URL. */
+  inboxAges?: Record<string, AwaitingAge>;
+  /** Tracker rows whose posting is closed, by row number. Listed only on the Discarded and Skip tabs, or with `?closed=1`. */
+  hiddenRows?: Record<string, string>;
+  /** The candidate's own triage config (config/profile.yml) for the inbox's warnings. */
+  triage?: TriageProfile;
 }) {
   const hasCv = useMemo(() => new Set(cvRows), [cvRows]);
   const params = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
+  const t = useT();
   const [isPending, startNavigation] = useTransition();
   const [pendingTab, setPendingTab] = useState<Tab | null>(null);
   // Starts AFTER the POST succeeds. React replays the confirmed save over
@@ -79,7 +116,7 @@ export function PipelineView({
   const [appliedAsk, setAppliedAsk] = useState<Application[] | null>(null);
   const appliedAskYesRef = useRef<HTMLButtonElement>(null);
   const appliedAskScope = useRef<{ selection: string; cursor: number; cursorKey: string } | null>(null);
-  const [cursor, setCursor] = useState(-1);
+  const [cursorAnchor, setCursorAnchor] = useState({ key: "", index: -1 });
   const [views, setViews] = useState<SavedView[]>([]);
   const [naming, setNaming] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -192,8 +229,8 @@ export function PipelineView({
       return true;
     } catch {
       storageRejected.current = true;
-      if (action === "remove") setRemovalWarning(REMOVAL_WARNING);
-      else setViewError("This view stays on this page only.");
+      if (action === "remove") setRemovalWarning(t("This removal is not saved yet. Reloading brings the view back."));
+      else setViewError(t("This view stays on this page only."));
       return false;
     }
   }
@@ -213,7 +250,7 @@ export function PipelineView({
   function saveCurrentView(name: string) {
     const view = normalizeView({ name, tab, q, min: minFilter, sort: sort.key, dir: sort.dir });
     if (!view) {
-      setViewError("Name the view first.");
+      setViewError(t("Name the view first."));
       return;
     }
     const { stored, base } = mutationBase();
@@ -222,7 +259,7 @@ export function PipelineView({
     const allow = [...omittedWhileRejected.current];
     const pending = [...pendingWhileRejected.current];
     if (!added || !keepsStoredNames(next, stored, allow) || !keepsPendingNames(next, pending, allow)) {
-      setViewError("Remove a view first.");
+      setViewError(t("Remove a view first."));
       return;
     }
     omittedWhileRejected.current = new Set(omissionAfterAttempt(allow, view.name, true));
@@ -244,7 +281,7 @@ export function PipelineView({
       omittedWhileRejected.current.add(name);
       pendingWhileRejected.current.delete(name);
       setViews((current) => current.filter((view) => view.name !== name));
-      setRemovalWarning(REMOVAL_WARNING);
+      setRemovalWarning(t("This removal is not saved yet. Reloading brings the view back."));
       return;
     }
     setViews(next);
@@ -298,7 +335,7 @@ export function PipelineView({
       if (tab !== "ALL" && !rowOnPipelineTab(status, tab) && (restoreFocus || focusedRow?.dataset.applicationKey === key)) {
         activeTab.current?.focus();
       }
-      setAnnouncement(`Application #${r.n} status saved as ${status}.`);
+      setAnnouncement(t("Application #{n} status saved as {status}.", { n: r.n, status: translateStatus(t, status) }));
       startTransition(() => {
         showSavedStatus({ key, status });
         router.refresh();
@@ -361,7 +398,12 @@ export function PipelineView({
     };
   }, []);
   // Tab counts depend on the row list alone, never on the query or the sort.
+  const showHidden = params.get("closed") === "1";
   const tabCounts = useMemo(() => pipelineTabCounts(visibleApplications), [visibleApplications]);
+  const hiddenCounts = useMemo(
+    () => pipelineTabCounts(visibleApplications.filter((r) => isHiddenRow(r, hiddenRows))),
+    [visibleApplications, hiddenRows],
+  );
   const needle = query.toLowerCase();
   const matchesFilters = useCallback(
     (r: Application) => {
@@ -374,11 +416,13 @@ export function PipelineView({
     [minFilter, needle, scoreOf, searchTextOf],
   );
 
-  const tabRows = useMemo(() => {
+  const onTab = useMemo(() => {
     if (tab === "INBOX") return [];
     if (tab === "ALL") return visibleApplications;
     return visibleApplications.filter((r) => rowOnPipelineTab(r.status, tab));
   }, [visibleApplications, tab]);
+  const tabRows = useMemo(() => listedRows(onTab, hiddenRows, tab, showHidden), [onTab, hiddenRows, tab, showHidden]);
+  const hiddenOnTab = tabHidesRows(tab) ? onTab.length - listedRows(onTab, hiddenRows, tab, false).length : 0;
 
   const filtered = useMemo(
     () =>
@@ -393,19 +437,27 @@ export function PipelineView({
     [tabRows, matchesFilters, sortKey, sortDir, scoreOf, companyLabelOf],
   );
 
+  const filteredKeys = useMemo(() => filtered.map(applicationKey), [filtered]);
+  const cursor = trackerCursorIndex(filteredKeys, cursorAnchor);
+  const cursorKey = filteredKeys[cursor] ?? "";
+
   const filtering = query !== "" || minFilter != null;
   const tabLabel = tab === "ALL" ? null : tab.charAt(0) + tab.slice(1).toLowerCase();
   // The empty state needs the All-tab match count. Memoize it with the same
   // inputs as the table filter so a keystroke, while the deferred query is
   // unchanged, does not scan the tracker again.
   const matchesInAll = useMemo(
-    () => visibleApplications.filter(matchesFilters).length,
-    [visibleApplications, matchesFilters],
+    () => listedRows(visibleApplications, hiddenRows, "ALL", showHidden).filter(matchesFilters).length,
+    [visibleApplications, hiddenRows, showHidden, matchesFilters],
+  );
+  const hiddenMatches = useMemo(
+    () => (showHidden ? 0 : listedRows(visibleApplications, hiddenRows, "ALL", true).filter(matchesFilters).length - matchesInAll),
+    [visibleApplications, hiddenRows, showHidden, matchesFilters, matchesInAll],
   );
   const emptyState =
     filtered.length > 0
       ? null
-      : trackerEmptyState({ tabLabel, query, minScore: minFilter, matchesInAll });
+      : trackerEmptyState({ tabLabel, query, minScore: minFilter, matchesInAll, hiddenMatches });
   const searchInput = useRef<HTMLInputElement>(null);
 
   function clearSearch() {
@@ -420,10 +472,15 @@ export function PipelineView({
       query,
       minFilter,
       showAll: () => setParams({ tab: "ALL" }),
+      showHidden: () => setParams({ tab: "ALL", closed: "1" }),
       clearSearch,
       clearMin: () => setParams({ min: null }),
     });
-  const filterStatus = isPending || !filtering ? "" : empty ? empty.heading : `${filtered.length} of ${tabRows.length} shown`;
+  const filterStatus = isPending || !filtering
+    ? ""
+    : empty
+      ? empty.heading
+      : t("{shown} of {total} shown", { shown: filtered.length, total: tabRows.length });
 
   const filterKey = `${visibleTab}|${deferredQ}|${sort.key}|${sort.dir}|${minFilter ?? ""}|${filtered.length}`;
   const [windowState, setWindowState] = useState<{ key: string; span: { start: number; end: number } } | null>(null);
@@ -497,7 +554,6 @@ export function PipelineView({
     };
   }, [filterKey, filtered.length, rowPx, heldSaves, bulkError, hasSelection]);
 
-  const filteredKeys = filtered.map(applicationKey);
   const selectedRows = filtered.filter((r) => selected.has(applicationKey(r)));
   const allSelected = filteredKeys.length > 0 && filteredKeys.every((k) => selected.has(k));
 
@@ -547,16 +603,19 @@ export function PipelineView({
       const { saved, failed } = await saveStatuses(write, status);
       const notSaved = [
         ...failed,
-        ...inFlight.map((row) => ({ n: row.n, error: "a status save is already in progress" })),
+        ...inFlight.map((row) => ({ n: row.n, error: t("a status save is already in progress") })),
       ];
       const failedNums = new Set(notSaved.map((f) => f.n));
       const savedNums = new Set(saved);
       setSelected((current) => new Set(selectionAfterFailedSave([...current], rows, failedNums, applicationKey)));
       if (notSaved.length > 0) {
-        setBulkError(`${notSaved.length} not saved: ${notSaved.map((f) => `#${f.n} (${f.error})`).join(", ")}`);
+        setBulkError(t("{count} not saved: {details}", {
+          count: notSaved.length,
+          details: notSaved.map((f) => `#${f.n} (${f.error})`).join(", "),
+        }));
       }
       if (saved.length > 0 || failed.length > 0) {
-        setAnnouncement(`${saved.length} application${saved.length === 1 ? "" : "s"} set to ${status}.`);
+        setAnnouncement(t.n(saved.length, "{n} application set to {status}.", "{n} applications set to {status}.", { status: translateStatus(t, status) }));
       }
       // A row saved here no longer has an older failure to show.
       const savedKeys = write.filter((row) => savedNums.has(row.n)).map((row) => applicationKey(row));
@@ -589,14 +648,13 @@ export function PipelineView({
     void commitStatus(rows, status);
   }
 
-  const keyState = useRef({ visibleTab, filtered, cursor, selectedRows, isPending });
+  const keyState = useRef({ visibleTab, filtered, filteredKeys, cursor, selectedRows, isPending });
   const requestRef = useRef(requestStatus);
   useLayoutEffect(() => {
-    keyState.current = { visibleTab, filtered, cursor, selectedRows, isPending };
+    keyState.current = { visibleTab, filtered, filteredKeys, cursor, selectedRows, isPending };
     requestRef.current = requestStatus;
   });
   const selectionToken = appliedSelectionToken(selectedRows.map((row) => applicationKey(row)));
-  const cursorKey = cursor >= 0 && filtered[cursor] ? applicationKey(filtered[cursor]) : "";
   useEffect(() => {
     if (!appliedAsk || !appliedAskScope.current) return;
     if (!appliedPromptStale({
@@ -640,7 +698,10 @@ export function PipelineView({
       if (command.name === "next" || command.name === "prev") {
         event.preventDefault();
         const delta = command.name === "next" ? 1 : -1;
-        setCursor((index) => moveCursor(index, state.filtered.length, delta));
+        setCursorAnchor((anchor) => {
+          const index = moveCursor(trackerCursorIndex(state.filteredKeys, anchor), state.filteredKeys.length, delta);
+          return { index, key: state.filteredKeys[index] ?? "" };
+        });
         return;
       }
       const rows = state.selectedRows.length > 0
@@ -655,13 +716,13 @@ export function PipelineView({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  // Keyed on the count, not the array. filtered is rebuilt whenever sort or the
-  // optimistic rows change identity, and a state update after each rebuild kept
-  // the deferred search render from finishing.
-  const rowCount = filtered.length;
-  useEffect(() => {
-    setCursor((index) => (rowCount === 0 ? -1 : index < 0 ? index : Math.min(index, rowCount - 1)));
-  }, [rowCount]);
+  // Remember the resolved position for the next fallback. If a row leaves
+  // the tab, anchor to the replacement so it stays selected on later sorts.
+  useLayoutEffect(() => {
+    if (cursor !== cursorAnchor.index || cursorKey !== cursorAnchor.key) {
+      setCursorAnchor({ index: cursor, key: cursorKey });
+    }
+  }, [cursor, cursorKey, cursorAnchor]);
   // Set when j/k moved to a row the window had not mounted. Once that row
   // mounts it is scrolled into view by its real height, which can differ from
   // the spacer's per-row guess.
@@ -683,7 +744,7 @@ export function PipelineView({
     if (top < window.scrollY) window.scrollTo({ top });
     else window.scrollTo({ top: top + rowPx - window.innerHeight });
     // Not keyed on rowPx: a new measurement must not move the page.
-  }, [cursor, visibleTab]);
+  }, [cursor, cursorKey, visibleTab]);
   useLayoutEffect(() => {
     if (!cursorScrollPending.current) return;
     const row = document.querySelector('[data-tracker-cursor="true"]');
@@ -696,10 +757,12 @@ export function PipelineView({
     <PageFrame width="wide">
       <div className="flex items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl tracking-tight text-landing">Pipeline</h1>
+          <h1 className="font-display text-2xl tracking-tight text-landing">{t("Pipeline")}</h1>
           <p className="mt-1 text-sm text-muted">
-            <span className="tabular-nums">{inboxCount}</span> in inbox ·{" "}
-            <span className="tabular-nums">{visibleApplications.length}</span> tracked
+            {rich(t("{inbox} in inbox · {tracked} tracked"), {
+              inbox: <span className="tabular-nums">{inboxCount}</span>,
+              tracked: <span className="tabular-nums">{visibleApplications.length}</span>,
+            })}
           </p>
         </div>
         {/* the tracker has its own search; the inbox brings its own facet filters */}
@@ -710,7 +773,7 @@ export function PipelineView({
               <input
                 ref={searchInput}
                 type="search"
-                aria-label="Search applications"
+                aria-label={t("Search applications")}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 onKeyDown={(e) => {
@@ -719,13 +782,13 @@ export function PipelineView({
                     setQ("");
                   }
                 }}
-                placeholder="Search company or role…"
+                placeholder={t("Search company or role…")}
                 className="w-full rounded-md border border-border bg-surface/60 py-2 pl-9 pr-9 text-sm outline-none transition-colors placeholder:text-faint focus:border-brand/50 focus-visible:ring-2 focus-visible:ring-brand/40 [&::-webkit-search-cancel-button]:appearance-none"
               />
               {q && (
                 <button
                   type="button"
-                  aria-label="Clear search"
+                  aria-label={t("Clear search")}
                   onClick={clearSearch}
                   className="absolute right-1.5 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded text-faint transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40"
                 >
@@ -737,11 +800,11 @@ export function PipelineView({
               type="button"
               onClick={downloadCsv}
               disabled={isPending || filtered.length === 0}
-              title={`Download the ${filtered.length} row${filtered.length === 1 ? "" : "s"} shown as a CSV file`}
+              title={t.n(filtered.length, "Download the {n} row shown as a CSV file", "Download the {n} rows shown as a CSV file")}
               className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-surface/60 px-3 py-2 text-sm text-muted transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px] max-sm:min-w-[44px] max-sm:justify-center max-sm:px-0"
             >
               <Download aria-hidden="true" className="size-4" />
-              <span className="max-sm:sr-only">Download CSV</span>
+              <span className="max-sm:sr-only">{t("Download CSV")}</span>
             </button>
           </div>
         )}
@@ -749,14 +812,14 @@ export function PipelineView({
 
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {visibleTab !== "INBOX" && <label className="inline-flex items-center gap-2 text-xs text-muted">
-          Score
+          {t("Score")}
           <select
-            aria-label="Minimum score"
+            aria-label={t("Minimum score")}
             value={minFilter ?? ""}
             onChange={(event) => setParams({ min: event.target.value === "" ? null : event.target.value })}
             className="rounded-md border border-border bg-surface px-2 py-1 text-sm text-foreground"
           >
-            <option value="">Any</option>
+            <option value="">{t("Any")}</option>
             {minFilter != null && !SCORE_FLOORS.includes(minFilter) && (
               <option value={String(minFilter)}>{minFilter}+</option>
             )}
@@ -772,7 +835,7 @@ export function PipelineView({
               <button type="button" onClick={() => applySaved(view)} className="px-2.5 py-1 text-xs font-medium text-foreground">
                 {view.name}
               </button>
-              <button type="button" aria-label={`Remove view ${view.name}`} onClick={() => removeSavedView(view.name)} className="px-1.5 text-xs text-faint hover:text-foreground">
+              <button type="button" aria-label={t("Remove view {name}", { name: view.name })} onClick={() => removeSavedView(view.name)} className="px-1.5 text-xs text-faint hover:text-foreground">
                 ×
               </button>
             </span>
@@ -787,18 +850,18 @@ export function PipelineView({
             className="inline-flex items-center gap-2"
           >
             <input
-              aria-label="View name"
+              aria-label={t("View name")}
               value={draftName}
               autoFocus
               onChange={(event) => setDraftName(event.target.value)}
               className="w-36 rounded-md border border-border bg-surface px-2 py-1 text-sm outline-none focus:border-brand/50"
             />
-            <button type="submit" className="text-xs font-medium text-brand-text">Save</button>
-            <button type="button" onClick={() => { setNaming(false); setDraftName(""); setViewError(""); }} className="text-xs text-muted">Cancel</button>
+            <button type="submit" className="text-xs font-medium text-brand-text">{t("Save")}</button>
+            <button type="button" onClick={() => { setNaming(false); setDraftName(""); setViewError(""); }} className="text-xs text-muted">{t("Cancel")}</button>
           </form>
         ) : (
           <button type="button" onClick={() => { setViewError(""); setNaming(true); }} className="rounded-full border border-border px-2.5 py-1 text-xs font-medium text-muted hover:text-foreground">
-            Save view
+            {t("Save view")}
           </button>
         )}
         {viewError && <span role="alert" className="text-xs text-red-500">{viewError}</span>}
@@ -807,48 +870,61 @@ export function PipelineView({
 
       {/* tabs */}
       <div className="mt-6 flex min-w-0 flex-nowrap gap-1 overflow-x-auto overflow-y-hidden border-b border-border">
-        {PIPELINE_TABS.map((t) => {
+        {PIPELINE_TABS.map((tabKey) => {
           const count =
-            t === "INBOX"
+            tabKey === "INBOX"
               ? inboxCount
-              : t === "ALL"
-                ? visibleApplications.length
-                : (tabCounts.get(t) ?? 0);
-          if (t === "OTHER" && count === 0 && visibleTab !== "OTHER") return null;
+              : tabKey === "ALL"
+                ? listedRows(visibleApplications, hiddenRows, "ALL", showHidden).length
+                : showHidden || !tabHidesRows(tabKey)
+                  ? (tabCounts.get(tabKey) ?? 0)
+                  : (tabCounts.get(tabKey) ?? 0) - (hiddenCounts.get(tabKey) ?? 0);
+          if (tabKey === "OTHER" && count === 0 && visibleTab !== "OTHER") return null;
           return (
             <button
-              key={t}
+              key={tabKey}
               type="button"
-              ref={tab === t ? activeTab : undefined}
-              aria-pressed={visibleTab === t}
-              onClick={() => setParams({ tab: t === "INBOX" ? null : t })}
+              ref={tab === tabKey ? activeTab : undefined}
+              aria-pressed={visibleTab === tabKey}
+              onClick={() => setParams({ tab: tabKey === "INBOX" ? null : tabKey })}
               className={cn(
                 // gap-1, not a whitespace text node: flex containers drop
                 // whitespace-only anonymous items, which rendered "INBOX0".
                 "-mb-px inline-flex shrink-0 items-center justify-center gap-1 border-b-2 px-3 py-2 text-xs font-medium transition-colors max-sm:min-h-[44px]",
-                visibleTab === t
+                visibleTab === tabKey
                   ? "border-brand text-foreground"
                   : "border-transparent text-muted hover:text-foreground",
               )}
             >
-              {t} <span className="text-faint tabular-nums">{count}</span>
+              {tabKey} <span className="text-faint tabular-nums">{count}</span>
             </button>
           );
         })}
       </div>
 
+      {tab !== "INBOX" && hiddenOnTab > 0 && (
+        <button
+          type="button"
+          aria-pressed={showHidden}
+          onClick={() => setParams({ closed: showHidden ? null : "1" })}
+          className="mt-2 text-xs text-brand-text underline-offset-2 hover:underline max-sm:min-h-[44px]"
+        >
+          {`${showHidden ? "Hide" : "Show"} ${hiddenOnTab} ${tab === "ALL" ? "closed, skipped, or discarded" : "closed"} ${hiddenOnTab === 1 ? "posting" : "postings"}`}
+        </button>
+      )}
+
       <p role="status" className="sr-only">{announcement}</p>
 
       {visibleTab !== "INBOX" && minFilter != null && (
         <div className="mt-3 flex items-center gap-2">
-          <span className="text-xs text-faint">Filtered:</span>
+          <span className="text-xs text-faint">{t("Filtered:")}</span>
           <button
             type="button"
             onClick={() => setParams({ min: null })}
             className="inline-flex items-center gap-1.5 rounded-full border border-brand/40 bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand-text transition-colors hover:bg-brand/15"
-            title="Clear score filter"
+            title={t("Clear score filter")}
           >
-            score ≥ {minFilter.toFixed(1)}
+            {t("score ≥ {min}", { min: minFilter.toFixed(1) })}
             <X className="size-3" />
           </button>
         </div>
@@ -862,17 +938,17 @@ export function PipelineView({
 
       {visibleTab !== "INBOX" && selectedRows.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface/60 px-3 py-2 text-sm">
-          <span className="tabular-nums">{selectedRows.length} selected</span>
+          <span className="tabular-nums">{t("{count} selected", { count: selectedRows.length })}</span>
           <select
-            aria-label="Status for selected applications"
+            aria-label={t("Status for selected applications")}
             value={bulkStatus}
             onChange={(e) => setBulkStatus(e.target.value)}
             disabled={bulkBusy}
             className="rounded-md border border-border bg-surface px-2 py-1 text-sm"
           >
-            <option value="">Set status…</option>
+            <option value="">{t("Set status…")}</option>
             {CANONICAL_STATES.map((s) => (
-              <option key={s} value={s}>{s}</option>
+              <option key={s} value={s}>{translateStatus(t, s)}</option>
             ))}
           </select>
           <button
@@ -881,7 +957,7 @@ export function PipelineView({
             disabled={!bulkStatus || bulkBusy}
             className="rounded-md border border-brand/40 bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand-text disabled:opacity-50"
           >
-            {bulkBusy ? "Saving…" : "Apply"}
+            {bulkBusy ? t("Saving…") : t("Apply")}
           </button>
           {selectedRows.length >= 2 && selectedRows.length <= COMPARE_MAX && (
             <Link
@@ -889,11 +965,11 @@ export function PipelineView({
               onClick={syncTypedSearch}
               className="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-foreground hover:border-brand/40 hover:text-brand-text"
             >
-              Compare
+              {t("Compare")}
             </Link>
           )}
           <button type="button" onClick={() => setSelected(new Set())} className="text-xs text-muted hover:text-foreground">
-            Clear
+            {t("Clear")}
           </button>
         </div>
       )}
@@ -912,7 +988,7 @@ export function PipelineView({
               {appliedWriteAllowed({ status: "Applied", confirmed: false }).yesLabel}
             </button>
             <button type="button" disabled={bulkBusy} onClick={() => setAppliedAsk(null)} className="text-xs text-muted hover:text-foreground disabled:opacity-60">
-              Not yet
+              {t("Not yet")}
             </button>
           </div>
         </div>
@@ -926,14 +1002,14 @@ export function PipelineView({
         <div className="mt-3 space-y-1">
           {offscreenFailures.map((failure) => (
             <p key={failure.key} role="alert" className="text-xs text-red-500">
-              Application #{failure.n} was not saved. {failure.error}
+              {t("Application #{n} was not saved. {error}", { n: failure.n, error: failure.error })}
             </p>
           ))}
         </div>
       )}
 
       {visibleTab !== "INBOX" && (
-        <p className="mt-2 text-xs text-faint">j and k move. 1 Evaluated, 2 Applied, 3 Responded, 4 Interview, 5 Offer, 6 Rejected, 7 Discarded, 8 SKIP. Shift-click selects the rows in between.</p>
+        <p className="mt-2 text-xs text-faint">{t("j and k move. 1 Evaluated, 2 Applied, 3 Responded, 4 Interview, 5 Offer, 6 Rejected, 7 Discarded, 8 SKIP. Shift-click selects the rows in between.")}</p>
       )}
 
       {visibleTab === "INBOX" ? (
@@ -941,7 +1017,7 @@ export function PipelineView({
         <>
           {inbox === null ? (
             <div role="status" className="mt-4 overflow-x-auto rounded-2xl border border-border">
-              <span className="sr-only">Loading inbox…</span>
+              <span className="sr-only">{t("Loading inbox…")}</span>
               <table aria-hidden="true" className="w-full min-w-[44rem] text-sm">
                 <tbody className="divide-y divide-border">
                   <PipelineTableRowsSkeleton />
@@ -953,7 +1029,7 @@ export function PipelineView({
               {inboxFitError && (
                 <p role="alert" className="mt-2 whitespace-pre-wrap text-xs text-red-500">{inboxFitError}</p>
               )}
-              <InboxTriage inbox={inbox} />
+              <InboxTriage inbox={inbox} ages={inboxAges} triage={triage} />
               {inbox.length === 0 && <InboxEmpty tracked={visibleApplications.length} />}
             </>
           )}
@@ -966,16 +1042,16 @@ export function PipelineView({
            than letting w-full crush them on a phone. */
         <div className="mt-4 overflow-x-auto rounded-2xl border border-border">
           <table
-            aria-label="Tracked applications"
+            aria-label={t("Tracked applications")}
             aria-rowcount={filtered.length + 1}
-            className="w-full min-w-[44rem] text-sm min-[1440px]:table-fixed min-[1440px]:[&_th:nth-child(1)]:w-11 min-[1440px]:[&_th:nth-child(2)]:w-[4.5rem] min-[1440px]:[&_th:nth-child(3)]:w-[26%] min-[1440px]:[&_th:nth-child(4)]:w-[32%] min-[1440px]:[&_th:nth-child(5)]:w-[5.5rem] min-[1440px]:[&_th:nth-child(6)]:w-[14rem] min-[1440px]:[&_th:nth-child(7)]:w-[6.75rem] min-[1440px]:[&_th:nth-child(8)]:w-[4.75rem]"
+            className="w-full min-w-[44rem] text-sm min-[1440px]:table-fixed min-[1440px]:[&_th:nth-child(1)]:w-11 min-[1440px]:[&_th:nth-child(2)]:w-[4.5rem] min-[1440px]:[&_th:nth-child(3)]:w-[26%] min-[1440px]:[&_th:nth-child(4)]:w-[28%] min-[1440px]:[&_th:nth-child(5)]:w-[5.5rem] min-[1440px]:[&_th:nth-child(6)]:w-[14rem] min-[1440px]:[&_th:nth-child(7)]:w-[6.75rem] min-[1440px]:[&_th:nth-child(8)]:w-[6.75rem] min-[1440px]:[&_th:nth-child(9)]:w-[4.75rem]"
           >
             <thead className="bg-surface/60 text-left text-xs uppercase tracking-wide text-faint">
               <tr aria-rowindex={1}>
                 <th className="w-8 px-3 py-2.5">
                   <input
                     type="checkbox"
-                    aria-label="Select all shown applications"
+                    aria-label={t("Select all shown applications")}
                     checked={allSelected}
                     onChange={() => setSelected(allSelected ? new Set() : new Set(filteredKeys))}
                   />
@@ -986,7 +1062,7 @@ export function PipelineView({
                     aria-sort={sort.key === k ? (sort.dir === 1 ? "ascending" : "descending") : "none"}
                     className={cn(
                       "whitespace-nowrap px-4 py-2.5 font-medium",
-                      k === "date" && "hidden lg:table-cell",
+                      (k === "date" || k === "applied") && "hidden lg:table-cell",
                     )}
                   >
                     <button
@@ -994,12 +1070,12 @@ export function PipelineView({
                       className="inline-flex cursor-pointer select-none items-center gap-1 uppercase tracking-wide hover:text-foreground"
                       onClick={() => setParams({ sort: k, dir: sort.key === k ? sort.dir * -1 : -1 })}
                     >
-                      {k}
+                      {sortColumnLabel(t, k)}
                       <ChevronsUpDown aria-hidden="true" className="size-3" />
                     </button>
                   </th>
                 ))}
-                <th className="whitespace-nowrap px-4 py-2.5 font-medium">resume</th>
+                <th className="whitespace-nowrap px-4 py-2.5 font-medium">{t("resume")}</th>
               </tr>
             </thead>
             {/* Keep editors mounted while query navigation is pending: sorting
@@ -1106,6 +1182,7 @@ const TrackerRow = memo(function TrackerRow({
   onOpen: (event: MouseEvent<HTMLAnchorElement>, n: string) => void;
   onArm: (event: PointerEvent<HTMLAnchorElement>, n: string) => void;
 }) {
+  const t = useT();
   const company = companyPresentation(r);
   const key = applicationKey(r);
   const detailHref = `/pipeline/${encodeURIComponent(r.n)}${detailQuery ? `?${detailQuery}` : ""}`;
@@ -1117,7 +1194,7 @@ const TrackerRow = memo(function TrackerRow({
       <td className="w-8 px-3 py-3">
         <input
           type="checkbox"
-          aria-label={`Select ${company.label}, ${r.role} (#${r.n})`}
+          aria-label={t("Select {company}, {role} (#{n})", { company: company.label, role: r.role, n: r.n })}
           checked={selected}
           onChange={(event) => {
             const native = event.nativeEvent;
@@ -1140,7 +1217,7 @@ const TrackerRow = memo(function TrackerRow({
         <div className="flex min-w-0 items-center gap-2">
           <Link href={detailHref} tabIndex={-1} onPointerDown={arm} onClick={open} className="block max-w-72 truncate min-[1440px]:min-w-[8rem] min-[1440px]:flex-1 min-[1440px]:max-w-none" title={r.role}>{r.role}</Link>
           {r.closesAt ? (
-            <span className="whitespace-nowrap text-faint tabular-nums">Closes {r.closesAt}</span>
+            <span className="whitespace-nowrap text-faint tabular-nums">{t("Closes {date}", { date: r.closesAt })}</span>
           ) : null}
           {posting && (
             <a
@@ -1171,16 +1248,17 @@ const TrackerRow = memo(function TrackerRow({
         />
       </td>
       <td className="hidden whitespace-nowrap px-4 py-3 text-faint tabular-nums lg:table-cell">{r.date}</td>
+      <td className="hidden whitespace-nowrap px-4 py-3 text-faint tabular-nums lg:table-cell">{r.appliedDate || "—"}</td>
       <td className="whitespace-nowrap px-4 py-3">
         {hasCv ? (
           <a
             href={`/api/cv-pdf?application=${encodeURIComponent(r.n)}`}
             target="_blank"
             rel="noreferrer"
-            title="Open the tailored CV PDF"
+            title={t("Open the tailored CV PDF")}
             className="inline-flex items-center gap-1.5 text-brand-text hover:underline"
           >
-            <FileText aria-hidden="true" className="size-3.5" /> PDF
+            <FileText aria-hidden="true" className="size-3.5" /> {t("PDF")}
           </a>
         ) : (
           <span className="text-faint">—</span>
@@ -1197,6 +1275,7 @@ function emptyStateView(
     query: string;
     minFilter: number | null;
     showAll: () => void;
+    showHidden: () => void;
     clearSearch: () => void;
     clearMin: () => void;
   },
@@ -1204,6 +1283,7 @@ function emptyStateView(
   const copy = trackerEmptyPresentation(state, { tabLabel: ctx.tabLabel, query: ctx.query, minScore: ctx.minFilter });
   const run = {
     "show-all": ctx.showAll,
+    "show-hidden": ctx.showHidden,
     "clear-search": ctx.clearSearch,
     "clear-min": ctx.clearMin,
   };
@@ -1239,37 +1319,49 @@ function EmptyTracker({
 // Empty inbox. Self-sufficient for the mainstream user (a primary in-web action),
 // honest for devs (the CLI/file path stays, demoted to progressive transparency).
 function InboxEmpty({ tracked }: { tracked: number }) {
+  const t = useT();
   return (
     <div className="dot-bg mt-4 overflow-hidden rounded-2xl border border-border bg-surface/50 bg-origin-border bg-gradient-to-tr from-brand/10 via-transparent to-transparent shadow-lg">
       <div className="flex items-center gap-2 border-b border-foreground/10 px-5 py-3">
         <span className="size-2.5 rounded-full bg-foreground/15" aria-hidden="true" />
         <span className="size-2.5 rounded-full bg-foreground/15" aria-hidden="true" />
         <span className="size-2.5 rounded-full bg-foreground/15" aria-hidden="true" />
-        <span className="ml-3 font-mono text-xs tracking-wide text-muted">career-ops · inbox</span>
+        <span className="ml-3 font-mono text-xs tracking-wide text-muted">{t("career-ops · inbox")}</span>
       </div>
       <div className="px-6 py-10 text-center">
         <p className="font-display text-lg">
-          Your <span className="text-brand-text">inbox</span> is empty.
+          {rich(t("Your <b>inbox</b> is empty."), { b: (c) => <span className="text-brand-text">{c}</span> })}
         </p>
         {tracked > 0 && (
           <p className="mx-auto mt-2 max-w-sm text-sm text-muted">
-            New postings land here. Your{" "}
-            <Link href="/pipeline?tab=ALL" className="font-medium text-brand-text underline-offset-2 hover:underline">
-              {tracked} tracked role{tracked === 1 ? "" : "s"}
-            </Link>{" "}
-            {tracked === 1 ? "is" : "are"} under All.
+            {rich(
+              t.n(
+                tracked,
+                "New postings land here. Your <a>{n} tracked role</a> is under All.",
+                "New postings land here. Your <a>{n} tracked roles</a> are under All.",
+              ),
+              {
+                a: (c) => (
+                  <Link href="/pipeline?tab=ALL" className="font-medium text-brand-text underline-offset-2 hover:underline">
+                    {c}
+                  </Link>
+                ),
+              },
+            )}
           </p>
         )}
-        <p className="mx-auto mt-2 max-w-sm text-sm text-muted">Find roles that match your CV — free, no tokens spent.</p>
+        <p className="mx-auto mt-2 max-w-sm text-sm text-muted">{t("Find roles that match your CV — free, no tokens spent.")}</p>
         <Link
           href={pipelineFindRolesHref()}
           className="mt-5 inline-flex items-center gap-2 rounded-full bg-brand px-5 py-2.5 text-sm font-medium text-brand-foreground shadow-sm transition-all duration-200 hover:bg-brand-200 hover:-translate-y-0.5 hover:shadow-md"
         >
-          <Compass className="size-4" /> Find roles <ArrowRight className="size-4" />
+          <Compass className="size-4" /> {t("Find roles")} <ArrowRight className="size-4" />
         </Link>
         <p className="mx-auto mt-4 max-w-sm text-xs text-muted">
-          Prefer the terminal? Run <code className="rounded bg-surface-hover px-1 py-0.5 font-mono">career-ops scan</code>, or add job URLs to{" "}
-          <code className="rounded bg-surface-hover px-1 py-0.5 font-mono">data/pipeline.md</code>.
+          {rich(t("Prefer the terminal? Run <code>career-ops scan</code>, or add job URLs to <code2>data/pipeline.md</code2>."), {
+            code: (c) => <code className="rounded bg-surface-hover px-1 py-0.5 font-mono">{c}</code>,
+            code2: (c) => <code className="rounded bg-surface-hover px-1 py-0.5 font-mono">{c}</code>,
+          })}
         </p>
       </div>
     </div>

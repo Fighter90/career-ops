@@ -42,6 +42,7 @@ import {
 import { TokenAccumulator, formatBreakdown, normalizeOpenAIUsage } from './utils/token-tracker.mjs';
 import { buildBudgetedPrompt } from './lib/context-budget.mjs';
 import { endpointHeaders, buildTokenLimit } from './lib/endpoint-headers.mjs';
+import { redactKey as redactKeyWith } from './lib/redact-key.mjs';
 import { assertLlmRequestAllowed } from './lib/llm-outbound.mjs';
 import { installPiiInterceptor } from './lib/pii-interceptor.mjs';
 import {
@@ -214,6 +215,9 @@ if (postingUrl && !isPostingUrl(postingUrl)) {
   console.error(`❌  --posting-url must be a complete http(s) URL: "${postingUrl}"`);
   process.exit(1);
 }
+
+// Redact the API key from endpoint-derived text before printing it.
+const redactKey = (text) => redactKeyWith(text, apiKey);
 
 // ---------------------------------------------------------------------------
 // Endpoint + security guard.
@@ -483,8 +487,7 @@ try {
     // The body is the gateway's own text, and the one place this request's key
     // can come back out. gemini-eval.mjs redacts its key from error text the
     // same way; redact before truncating so a long key cannot survive in pieces.
-    const shown = apiKey ? body.split(apiKey).join('[REDACTED]') : body;
-    console.error(`    ${shown.slice(0, 300)}`);
+    console.error(`    ${redactKey(body).slice(0, 300)}`);
     if (res.status === 401 || res.status === 403) {
       console.error(`    → Check your API key for ${endpointHost}.`);
     } else if (res.status === 402) {
@@ -516,8 +519,19 @@ try {
     eventData = [];
     eventSize = 0;
     if (payload === '[DONE]') { streamDone = true; return; }
-    const obj = JSON.parse(payload);
-    if (obj.error) throw new Error(String(obj.error.message || obj.error).slice(0, 300));
+    let obj;
+    try {
+      obj = JSON.parse(payload);
+    } catch {
+      // Do not echo the payload: JSON.parse would quote its first characters, and a
+      // key left as that prefix no longer matches the catch-level redaction. The
+      // payload is not rewritten either — a key that collides with a field value
+      // (finish_reason "stop", say) must not change what a valid event means.
+      throw new Error('Malformed SSE payload from the endpoint (not valid JSON).');
+    }
+    // Redact before the cut: a key that straddles the 300-character boundary would
+    // otherwise leave a fragment that the catch-level redaction can no longer match.
+    if (obj.error) throw new Error(redactKey(obj.error.message || obj.error).slice(0, 300));
     // Some compatible endpoints report running totals or Groq-shaped usage.
     // Keep the latest complete counts, including a genuine measured zero.
     const usage = obj.usage ?? obj.x_groq?.usage;
@@ -592,7 +606,7 @@ try {
     console.error(`❌  Request timed out after ${Math.round(timeoutMs / 1000)}s.`);
     console.error(`    Try a smaller/faster model, or increase OPENAI_TIMEOUT_MS.`);
   } else {
-    console.error(`❌  API call failed: ${err.message}`);
+    console.error(`❌  API call failed: ${redactKey(err.message)}`);
   }
   await exitWhenDrained(1);
 }

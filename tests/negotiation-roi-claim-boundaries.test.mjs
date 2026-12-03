@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyClaim, analyze } from '../negotiation-roi.mjs';
+import { verifyClaim, analyze, extractQuantifiedClaims, computeCalculation } from '../negotiation-roi.mjs';
 
 test('verifyClaim rejects h/hr/hour unit prefixes inside unrelated words', () => {
   const claim = { type: 'time-reduction', before: { value: 8 }, after: { value: 2 } };
@@ -116,4 +116,23 @@ test('analyze enforces the safety gate end-to-end on h-word prose and sentence-e
   assert.ok(result.calculable[0].story.includes('Sentence-ending compact units'));
   assert.equal(result.uncalculable.length, 1);
   assert.equal(result.uncalculable[0].claimType, 'percent-reduction');
+});
+
+test('a bare --frequency is a usage error, not an absent flag', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const script = fileURLToPath(new URL('../negotiation-roi.mjs', import.meta.url));
+  for (const args of [['--wage', '50', '--frequency'], ['--wage', '50', '--frequency=']]) {
+    const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 15_000 });
+    assert.equal(r.status, 1, r.stderr || r.stdout);
+    assert.match(r.stderr, /--frequency requires a value/);
+  }
+});
+
+test('a reduction to minutes is read in minutes, not hours', () => {
+  const [claim] = extractQuantifiedClaims('Cut the nightly report from 3 hours to 20 minutes.', 'S');
+  assert.deepEqual(claim.after, { value: 20, unit: 'minutes' });
+  assert.equal(verifyClaim(claim, 'Cut the nightly report from 3 hours to 20 minutes.').verified, true);
+  const { calculation } = computeCalculation(claim, 'this happens weekly', { wage: 60 });
+  assert.equal(calculation.annualValue, 160 * 52);
 });

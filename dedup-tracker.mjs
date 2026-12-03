@@ -23,7 +23,7 @@ import {
   stripStatusDecoration, appendLedgerRows,
   resolveWorkspaceRoot, containedReportFile, reportUrlToken,
 } from './tracker-utils.mjs';
-import { resolveColumns, parseTrackerRow, isUnsetUrlCell, normalizeVia, extractReqNumber, parseScore, normalizeTextKey } from './tracker-parse.mjs';
+import { resolveColumns, parseTrackerRow, isUnsetUrlCell, normalizeVia, extractReqNumber, extractTrackerReportLinks, parseScore, normalizeTextKey } from './tracker-parse.mjs';
 import { validateFlags } from './lib/cli-flags.mjs';
 
 const CAREER_OPS = getCareerOpsRoot();
@@ -165,7 +165,7 @@ function extractReportNum(reportStr) {
  * Determine whether two tracker rows point to the same exact report identity.
  *
  * Exact identity is stronger than fuzzy role matching: it may cluster rows
- * even when an advanced status is present. Matching bracketed report numbers
+ * even when an advanced status is present. Matching local report targets
  * are that evidence. A shared tracker number alone is NOT — duplicate tracker
  * numbers are a known artifact of the old merge bug (verify-pipeline Check 12
  * exists because they never mean the same application), so a bare number match
@@ -176,9 +176,7 @@ function extractReportNum(reportStr) {
  * @returns {boolean} True when both rows represent the same report identity.
  */
 function sameReportIdentity(a, b) {
-  const reportA = extractReportNum(a.report);
-  const reportB = extractReportNum(b.report);
-  if (reportA !== null && reportA === reportB) return true;
+  if (a.reportTarget != null && a.reportTarget === b.reportTarget) return true;
   return a.num === b.num && normalizeRole(a.role) === normalizeRole(b.role);
 }
 
@@ -337,7 +335,7 @@ function reqNumsConflict(a, b) {
  * Decide whether two same-company tracker rows should be deduplicated.
  *
  * Rows merge only when they describe the same opening: either the exact same
- * report identity (same tracker number or bracketed report number), or an exact
+ * report identity (same tracker number and title, or the same report target), or an exact
  * role-title match after normalizing case and whitespace. Fuzzy title matching
  * is deliberately NOT used here — it collapsed distinct sibling roles at one
  * company (e.g. "Software Engineer, Data Infrastructure" vs "Senior Software
@@ -449,6 +447,8 @@ for (let i = 0; i < lines.length; i++) {
   const app = parseAppLine(lines[i]);
   if (app && app.num > 0) {
     app.lineIdx = i;
+    const targets = new Set(extractTrackerReportLinks(app.report).map(link => link.target));
+    app.reportTarget = targets.size === 1 ? targets.values().next().value : null;
     entries.push(app);
   }
 }
@@ -619,14 +619,18 @@ for (const [company, companyEntries] of groups) {
         const promoted = stripStatusDecoration(bestStatus);
         const parts = lines[lineIdx].split('|').map(s => s.trim());
         parts[COLMAP.status] = promoted;
-        lines[lineIdx] = rebuildRow(parts);
+        lines[lineIdx] = rebuildRow(parts) + (lines[lineIdx].endsWith('\r') ? '\r' : '');
         const donorNum = cluster.find(e => e.status === bestStatus)?.num;
         console.log(`  📝 #${keeper.num}: status promoted to "${promoted}" (from #${donorNum})`);
         promotions.push({ keeper, from: keeper.status, to: promoted, donorNum });
       }
     }
 
-    // Merge notes from removed entries
+    // Merge notes from removed entries. Compare whole `; `-separated entries,
+    // not substrings: a removed note "contact: ana" is not already present just
+    // because the keeper says "contact: anastasia".
+    const hasNoteSegment = (notes, segment) =>
+      String(notes).split('; ').some((part) => part.trim() === segment);
     let mergedNotes = String(keeper.notes || '').trim();
     const originalNotes = mergedNotes;
     for (let k = 1; k < cluster.length; k++) {
@@ -634,14 +638,24 @@ for (const [company, companyEntries] of groups) {
       const dupReportNum = extractReportNum(dupReport);
       if (dupReportNum !== null && dupReportNum !== extractReportNum(keeper.report)) {
         const reportNote = `also evaluated in ${dupReport}`;
-        if (!mergedNotes.includes(dupReport)) {
+        if (!hasNoteSegment(mergedNotes, reportNote)) {
           mergedNotes = mergedNotes && mergedNotes !== 'N/A' && mergedNotes !== '-' ? `${mergedNotes}; ${reportNote}` : reportNote;
         }
       }
       const dupNotes = String(cluster[k].notes || '').trim();
       if (dupNotes && dupNotes !== 'N/A' && dupNotes !== '❌' && dupNotes !== 'pending' && dupNotes !== '-') {
-        if (!mergedNotes.includes(dupNotes)) {
-          mergedNotes = mergedNotes && mergedNotes !== 'N/A' && mergedNotes !== '-' ? `${mergedNotes}; ${dupNotes}` : dupNotes;
+        // The removed row's notes may hold several `; `-separated entries, so
+        // compare each one: when both rows say "a; b", neither entry is missing
+        // and nothing is appended.
+        const additions = dupNotes
+          .split('; ')
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .filter((segment) => !hasNoteSegment(mergedNotes, segment));
+        if (additions.length > 0) {
+          mergedNotes = mergedNotes && mergedNotes !== 'N/A' && mergedNotes !== '-'
+            ? `${mergedNotes}; ${additions.join('; ')}`
+            : additions.join('; ');
         }
       }
     }
@@ -651,7 +665,7 @@ for (const [company, companyEntries] of groups) {
       if (lineIdx !== undefined) {
         const parts = lines[lineIdx].split('|').map(s => s.trim());
         parts[COLMAP.notes] = mergedNotes;
-        lines[lineIdx] = rebuildRow(parts);
+        lines[lineIdx] = rebuildRow(parts) + (lines[lineIdx].endsWith('\r') ? '\r' : '');
         keeper.notes = mergedNotes;
         console.log(`  📝 #${keeper.num}: notes merged`);
       }
@@ -669,7 +683,7 @@ for (const [company, companyEntries] of groups) {
       if (donor) {
         const parts = lines[keeper.lineIdx].split('|').map(s => s.trim());
         parts[COLMAP.url] = lines[donor.lineIdx].split('|').map(s => s.trim())[COLMAP.url];
-        lines[keeper.lineIdx] = rebuildRow(parts);
+        lines[keeper.lineIdx] = rebuildRow(parts) + (lines[keeper.lineIdx].endsWith('\r') ? '\r' : '');
         keeper.url = donor.url;
         console.log(`  🔗 #${keeper.num}: posting URL kept from #${donor.num}`);
       }
