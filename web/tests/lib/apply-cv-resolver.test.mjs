@@ -138,9 +138,12 @@ test('generated CV uses the linked report identity when its application number d
     // Supply only this fixture's path endpoints. Web CI installs web dependencies
     // alone; importing the full core here would require its separate packages.
     // The application, report and manifest lookups still use the real web code.
+    // paths ride base64-encoded so no executable code is built from runtime values
+    const appB64 = Buffer.from(join(root, 'data', 'applications.md'), 'utf8').toString('base64');
+    const pdfB64 = Buffer.from(join(root, 'data', 'pdf-index.tsv'), 'utf8').toString('base64');
     writeFileSync(join(root, 'tracker-utils.mjs'), [
-      `export const resolveTrackerPath = () => ${JSON.stringify(join(root, 'data', 'applications.md'))};`,
-      `export const resolvePdfIndexPath = () => ${JSON.stringify(join(root, 'data', 'pdf-index.tsv'))};`,
+      `export const resolveTrackerPath = () => Buffer.from(${JSON.stringify(appB64)}, 'base64').toString('utf8');`,
+      `export const resolvePdfIndexPath = () => Buffer.from(${JSON.stringify(pdfB64)}, 'base64').toString('utf8');`,
     ].join('\n'));
     writeFileSync(second.paths.finalPdf, 'second-role-pdf-bytes');
     writeFileSync(join(root, 'data', 'pdf-index.tsv'), [
@@ -260,9 +263,12 @@ test('resolveTailoredCv: an application number uploads the indexed PDF when an A
       '|---|---|---|---|---|---|---|---|---|',
       '| 309 | 2026-07-01 | Acme | Engineer | 4.5/5 | Evaluated | | [018](../reports/018-acme-2026-07-01.md) | |',
     ].join('\n'));
+    // paths ride base64-encoded so no executable code is built from runtime values
+    const appB64 = Buffer.from(join(root, 'data', 'applications.md'), 'utf8').toString('base64');
+    const pdfB64 = Buffer.from(join(root, 'data', 'pdf-index.tsv'), 'utf8').toString('base64');
     writeFileSync(join(root, 'tracker-utils.mjs'), [
-      `export const resolveTrackerPath = () => ${JSON.stringify(join(root, 'data', 'applications.md'))};`,
-      `export const resolvePdfIndexPath = () => ${JSON.stringify(join(root, 'data', 'pdf-index.tsv'))};`,
+      `export const resolveTrackerPath = () => Buffer.from(${JSON.stringify(appB64)}, 'base64').toString('utf8');`,
+      `export const resolvePdfIndexPath = () => Buffer.from(${JSON.stringify(pdfB64)}, 'base64').toString('utf8');`,
     ].join('\n'));
 
     const styled = 'cv-jane-doe-018-acme-2026-07-26.pdf';

@@ -100,7 +100,10 @@ test('a board below its --baseline count still fails --strict, in both shapes --
   const jobs = Array.from({ length: 6 }, (_, i) => ({
     id: i + 1, title: `Role ${i + 1}`, absolute_url: `https://job-boards.greenhouse.io/fictional-employer/jobs/${i + 1}`,
   }));
-  const sixPostings = `globalThis.fetch = async () => { requests++; return new Response(${JSON.stringify(JSON.stringify({ jobs }))}, { status: 200 }); };`;
+  const payloadDir = mkdtempSync(join(tmpdir(), 'audit-payload-'));
+  const payload = join(payloadDir, 'six-postings.json');
+  writeFileSync(payload, JSON.stringify({ jobs }));
+  const sixPostings = `import { readFileSync } from 'node:fs';\n    globalThis.fetch = async () => { requests++; return new Response(readFileSync(${JSON.stringify(payload)}, 'utf8'), { status: 200 }); };`;
   const rows = [{ name: 'Fictional Employer', count: 20 }];
   const drops = [{ name: 'Fictional Employer', before: 40, after: 20, lost: 20 }];
   for (const baseline of [rows, { rows, drops }]) {

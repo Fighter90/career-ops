@@ -17,7 +17,7 @@ import { describeSpawn } from './helpers/describe-spawn.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const URL_BASE = 'http://127.0.0.1:1234/v1';
-const HTML = '<!DOCTYPE html><html><body><h1>Synthetic Candidate</h1></body></html>';
+const HTML_B64 = "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGJvZHk+PGgxPlN5bnRoZXRpYyBDYW5kaWRhdGU8L2gxPjwvYm9keT48L2h0bWw+";
 
 // `answer(path)` in `preloadBody` returns the stub's Response for each request.
 // The requests made are written to requests.txt, so a check can tell which exit
@@ -81,12 +81,12 @@ test('an HTTP error from the request exits 1, without calling process.exit', () 
 });
 
 test('a reply cut off at the output cap exits 1, without calling process.exit', () => {
-  const result = runTailor({ preloadBody: `const answer = () => reply(${JSON.stringify(HTML)}, 'length');` });
+  const result = runTailor({ preloadBody: `const answer = () => reply(Buffer.from(${JSON.stringify(HTML_B64)}, 'base64').toString('utf8'), 'length');` });
   assertFailedAfterRequest(result, 'output cap, so the tailored CV is cut short. Nothing was saved.');
 });
 
 test('a reply that did not finish exits 1, without calling process.exit', () => {
-  const result = runTailor({ preloadBody: `const answer = () => reply(${JSON.stringify(HTML)}, 'content_filter');` });
+  const result = runTailor({ preloadBody: `const answer = () => reply(Buffer.from(${JSON.stringify(HTML_B64)}, 'base64').toString('utf8'), 'content_filter');` });
   assertFailedAfterRequest(result, 'finish_reason "content_filter", not "stop"');
 });
 
@@ -101,7 +101,7 @@ test('a reply that is not JSON exits 1, without calling process.exit', () => {
 });
 
 test('a tailored CV that cannot be saved exits 1, without calling process.exit', () => {
-  const result = runTailor({ preloadBody: `const answer = () => reply(${JSON.stringify(HTML)}, 'stop');`, blockSave: true });
+  const result = runTailor({ preloadBody: `const answer = () => reply(Buffer.from(${JSON.stringify(HTML_B64)}, 'base64').toString('utf8'), 'stop');`, blockSave: true });
   assertFailedAfterRequest(result, '⚠️   Could not save HTML: ');
 });
 

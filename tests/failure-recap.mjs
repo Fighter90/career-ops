@@ -107,7 +107,7 @@ export function stepSummary(failures, { os = '' } = {}) {
   out.push('Each one reruns on its own with the command under it. The full log has the output around it.', '');
   for (const g of groups.slice(0, MAX_SUITES)) {
     out.push(`### \`${g.suite}\``, '');
-    for (const m of g.messages.slice(0, MAX_MESSAGES_PER_SUITE)) out.push(`- ${m.replace(/([<>])/g, '\\$1')}`);
+    for (const m of g.messages.slice(0, MAX_MESSAGES_PER_SUITE)) out.push(`- ${m.replace(/([\\<>])/g, '\\$1')}`);
     if (g.messages.length > MAX_MESSAGES_PER_SUITE) out.push(`- … and ${g.messages.length - MAX_MESSAGES_PER_SUITE} more`);
     out.push('', `Rerun: \`${rerunCommand(g.suite)}\``, '');
     if (g.detail.length) {

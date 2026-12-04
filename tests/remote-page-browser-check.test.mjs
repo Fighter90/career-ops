@@ -134,7 +134,7 @@ test('any other launch failure keeps the generic advice, with the switch as a hi
   const results = await checkRemotePageBrowser({ probe: mac(), launch });
   assert.equal(results[0].pass, false);
   assert.match(results[0].label, /failed to launch: Timeout 180000ms exceeded\./);
-  assert.match(results[0].fix, new RegExp(`It tried ${MAC_CHROME.replace(/[.]/g, '\\.')} with Chromium's sandbox on`));
+  assert.match(results[0].fix, new RegExp(`It tried ${MAC_CHROME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} with Chromium's sandbox on`));
   assert.match(results[0].fix, new RegExp(`${SANDBOX_ENV}=off launches it that way`));
 });
 
